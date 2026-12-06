@@ -447,6 +447,40 @@ struct PluginPage {
     model: Option<crate::plugin_panel::PanelModel>,
 }
 
+/// Raw image payload extracted from a terminal cell or Kitty placement for the
+/// browser to display, copy, open in a new tab, or download.
+pub enum ExtractedImage {
+    Encoded(Vec<u8>),
+    Rgba { width: u32, height: u32, data: Vec<u8> },
+}
+
+impl ExtractedImage {
+    fn from_image_data(data: &termwiz::image::ImageData) -> Option<Self> {
+        use termwiz::image::ImageDataType;
+        match &*data.data() {
+            ImageDataType::EncodedFile(bytes) if !bytes.is_empty() => {
+                Some(Self::Encoded(bytes.clone()))
+            }
+            ImageDataType::EncodedLease(lease) => lease
+                .get_data()
+                .ok()
+                .filter(|b| !b.is_empty())
+                .map(Self::Encoded),
+            ImageDataType::Rgba8 { width, height, data, .. }
+                if *width > 0 && *height > 0 && !data.is_empty() =>
+            {
+                Some(Self::Rgba { width: *width, height: *height, data: data.clone() })
+            }
+            ImageDataType::AnimRgba8 { width, height, frames, .. }
+                if *width > 0 && *height > 0 && !frames.is_empty() =>
+            {
+                Some(Self::Rgba { width: *width, height: *height, data: frames[0].clone() })
+            }
+            _ => None,
+        }
+    }
+}
+
 pub struct PaneCell<P: Platform, L: Link> {
     pub session: Arc<PaneSession<AppHost<P, L>>>,
     pub scroll_from_bottom: usize,
@@ -3377,7 +3411,11 @@ impl<P: Platform, L: Link> App<P, L> {
             return;
         };
         if what == Pointer::Move {
-            Self::set_cursor(&self.inner.borrow(), "text");
+            let inner = self.inner.borrow();
+            let over_interactive = ev.mods.intersects(KeyModifiers::SUPER | KeyModifiers::CTRL)
+                && (Self::link_at_inner(&inner, ev.x, ev.y).is_some()
+                    || Self::has_image_at_inner(&inner, ev.x, ev.y));
+            Self::set_cursor(&inner, if over_interactive { "pointer" } else { "text" });
         }
         if what == Pointer::Down {
             let (advise, claim) = {
@@ -3773,6 +3811,143 @@ impl<P: Platform, L: Link> App<P, L> {
         };
         let start = session.mouse_event(event);
         Self::spawn_drain(&inner.platform, &session, start);
+    }
+
+    /// The hyperlink (OSC 8 or matched URL rule) under a canvas point, if any.
+    pub fn link_at(&self, client_x: f64, client_y: f64) -> Option<String> {
+        let inner = self.inner.borrow();
+        Self::link_at_inner(&inner, client_x, client_y)
+    }
+
+    /// Whether an inline terminal image lies under a canvas point.
+    pub fn has_image_at(&self, client_x: f64, client_y: f64) -> bool {
+        let inner = self.inner.borrow();
+        Self::has_image_at_inner(&inner, client_x, client_y)
+    }
+
+    /// Extract the raw image (encoded bytes or RGBA8 pixels) under a canvas point.
+    pub fn image_at(&self, client_x: f64, client_y: f64) -> Option<ExtractedImage> {
+        let inner = self.inner.borrow();
+        Self::image_data_at_inner(&inner, client_x, client_y)
+            .and_then(|img| ExtractedImage::from_image_data(&img))
+    }
+
+    fn link_at_inner(inner: &Inner<P, L>, client_x: f64, client_y: f64) -> Option<String> {
+        let hit = Self::hit_under(inner, client_x, client_y)?;
+        let cell = inner.panes.get(&hit.pane_id)?;
+        let rows_shown = Self::placements(inner)
+            .into_iter()
+            .find(|p| p.pane_id == hit.pane_id)
+            .map(|p| Self::shown_in(inner, &p).1)
+            .unwrap_or(inner.rows);
+        let dims = Self::shown_dims(&cell.session);
+        let visible = visible_rows(&dims, rows_shown, cell.scroll_from_bottom);
+        let stable_row = visible.start + hit.row as StableRowIndex;
+        let (first, lines) = cell.session.get_lines(stable_row..stable_row + 1);
+        let idx = usize::try_from(stable_row - first).ok()?;
+        let line = lines.get(idx)?;
+        if let Some(uri) = line
+            .get_cell(hit.col)
+            .and_then(|c| c.attrs().hyperlink().map(|link| link.uri().to_string()))
+        {
+            return Some(uri);
+        }
+        let rules = <crate::host::Config as thinkterm_session::host::HostConfig>::hyperlink_rules(
+            &inner.host.config,
+        );
+        if rules.is_empty() {
+            return None;
+        }
+        let mut scanned = line.clone();
+        scanned.scan_and_create_hyperlinks(&rules);
+        scanned
+            .get_cell(hit.col)
+            .and_then(|c| c.attrs().hyperlink().map(|link| link.uri().to_string()))
+    }
+
+    fn has_image_at_inner(inner: &Inner<P, L>, client_x: f64, client_y: f64) -> bool {
+        Self::image_data_at_inner(inner, client_x, client_y).is_some()
+    }
+
+    fn image_data_at_inner(
+        inner: &Inner<P, L>,
+        client_x: f64,
+        client_y: f64,
+    ) -> Option<Arc<termwiz::image::ImageData>> {
+        let hit = Self::hit_under(inner, client_x, client_y)?;
+        let place = Self::placements(inner)
+            .into_iter()
+            .find(|p| p.pane_id == hit.pane_id)?;
+        let cell = inner.panes.get(&hit.pane_id)?;
+        let (cols_shown, rows_shown) = Self::shown_in(inner, &place);
+        let dims = Self::shown_dims(&cell.session);
+        let visible = visible_rows(&dims, rows_shown, cell.scroll_from_bottom);
+        let stable_row = visible.start + hit.row as StableRowIndex;
+
+        // 1. Check inline cell image attachments (iTerm2 OSC 1337, Sixel, Kitty inline).
+        let (first, lines) = cell.session.get_lines(stable_row..stable_row + 1);
+        if let Ok(idx) = usize::try_from(stable_row - first) {
+            if let Some(line) = lines.get(idx) {
+                if let Some(c) = line.get_cell(hit.col) {
+                    if let Some(img) = c.attrs().image_attachments().last() {
+                        return Some(Arc::clone(img.image_data()));
+                    }
+                }
+            }
+        }
+
+        // 2. Check Kitty relative scene placements overlapping this pixel.
+        let revision = inner
+            .frame_control
+            .get(&place.pane_id)
+            .and_then(|(_, rev)| *rev)?;
+        let [left, top, _, _] = inner.canvas_rect;
+        let dev_x = ((client_x - left) * inner.dpr) as f32;
+        let dev_y = ((client_y - top) * inner.dpr) as f32;
+        let pad = Self::pad(inner);
+        let root_w = inner.glyphs.metrics.cell_size.width as f32;
+        let root_h = inner.glyphs.metrics.cell_size.height as f32;
+        let (cell_w, cell_h) = Self::pane_cell(inner, &place);
+        let (cell_w, cell_h) = (cell_w as f32, cell_h as f32);
+        let frame_origin = (
+            pad.0 + place.frame.left as f32 * root_w,
+            pad.1 + place.frame.top as f32 * root_h,
+        );
+        let content_top = frame_origin.1 + Self::content_offset(inner, &place);
+        let origin = (frame_origin.0, content_top - cell.scroll_px);
+        let clip = (cols_shown as f32 * cell_w, rows_shown as f32 * cell_h);
+        let viewport = crate::graphics::RelativeViewport {
+            seqno: cell.session.current_seqno() as u64,
+            first: visible.start as i64,
+            alternate: cell.session.is_alt_screen(),
+            origin,
+            cell: (cell_w, cell_h),
+            source_cell: (
+                (dims.pixel_width / dims.cols.max(1)) as u32,
+                (dims.pixel_height / dims.viewport_rows.max(1)) as u32,
+            ),
+            clip: [
+                frame_origin.0,
+                content_top,
+                frame_origin.0 + clip.0,
+                content_top + clip.1,
+            ],
+        };
+        let versions = inner.host.image_versions.borrow();
+        let mut found = None;
+        for (id, hash, generation, views) in versions.relative_images(place.pane_id) {
+            for view in views {
+                let Some(slice) = crate::graphics::relative_slice(view, &viewport) else {
+                    continue;
+                };
+                if slice.contains(dev_x, dev_y) {
+                    if let Some(image) = cell.session.scene_image(id, hash, generation, revision) {
+                        found = Some(image);
+                    }
+                }
+            }
+        }
+        found
     }
 
     pub fn focus(&self, focused: bool) {
@@ -5568,6 +5743,15 @@ impl<P: Platform, L: Link> App<P, L> {
     /// Spaces in one menu.
     pub fn spaces(&self) -> Vec<crate::tree::SpaceEntry> {
         self.inner.borrow().tree.spaces()
+    }
+
+    /// Rename a terminal tab via `Pdu::TabTitleChanged`.
+    pub fn rename_tab(self: &Rc<Self>, tab_id: TabId, title: String) {
+        self.act(
+            "web-act-rename-tab",
+            Pdu::TabTitleChanged(codec::TabTitleChanged { tab_id, title }),
+            |app, _| app.refresh_layout(),
+        );
     }
 
     /// A context menu for something on the page: `kind` names what was
@@ -7651,6 +7835,7 @@ impl<P: Platform, L: Link> App<P, L> {
                 };
                 self.kill_panes(panes);
             }
+            MenuAction::RenameTab(_) => {}
             MenuAction::NewTabRight => self.new_tab(),
             MenuAction::Zoom(pane) => self.toggle_zoom(Some(pane)),
             MenuAction::Pin(id, on) => self.on_side_click(SideClick::Pin(id, on)),

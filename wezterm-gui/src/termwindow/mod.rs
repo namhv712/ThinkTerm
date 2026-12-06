@@ -680,6 +680,15 @@ pub(crate) enum ContextMenuApplicationAction {
     OpenRemoteFilePreview(remote_files::RemotePath),
     EditRecordingOverlay,
     ClearRecordingOverlay,
+    OpenLink {
+        uri: String,
+        pane_id: PaneId,
+        anchor: ::window::Point,
+    },
+    CopyLink(String),
+    OpenTerminalImage(Arc<termwiz::image::ImageData>),
+    CopyTerminalImage(Arc<termwiz::image::ImageData>),
+    SaveTerminalImage(Arc<termwiz::image::ImageData>),
     /// One entry of the Remote Hosts page's card menu, carrying the host it
     /// was raised on. An owned id rather than a list index: the page's
     /// filtered list can change between building the menu and choosing from
@@ -13845,6 +13854,18 @@ impl TermWindow {
                 open_uri(lua, window, pane, link.uri().to_string(), anchor)
             }))
             .detach();
+            return;
+        }
+        // If no hyperlink is under the cursor, Cmd+Click on an inline image opens it externally.
+        let coords = self
+            .pane_state(pane.pane_id())
+            .mouse_terminal_coords
+            .as_ref()
+            .map(|(click, stable_row)| (*stable_row, click.column));
+        if let Some((stable_row, column)) = coords {
+            if let Some(img) = link_open::image_data_at_cell(pane, stable_row, column) {
+                link_open::open_terminal_image_externally(img);
+            }
         }
     }
     fn close_current_pane(&mut self, confirm: bool) {

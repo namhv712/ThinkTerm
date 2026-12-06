@@ -317,6 +317,12 @@ pub(crate) struct RelativeViewport {
 #[derive(Clone, Copy)]
 pub(crate) struct RelativeSlice(Slice);
 
+impl RelativeSlice {
+    pub(crate) fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.0.rect[0] && x <= self.0.rect[2] && y >= self.0.rect[1] && y <= self.0.rect[3]
+    }
+}
+
 pub(crate) fn relative_slice(view: &wezterm_term::kitty_relative::RelativeView, viewport: &RelativeViewport) -> Option<RelativeSlice> {
     if view.source_seqno > viewport.seqno || view.anchor.alt_screen != viewport.alternate
         || viewport.cell.0 <= 0.0 || viewport.cell.1 <= 0.0

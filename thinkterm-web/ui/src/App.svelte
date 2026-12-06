@@ -7,6 +7,7 @@
   import Card from './Card.svelte';
   import ContextMenu from './ContextMenu.svelte';
   import DragLayer from './DragLayer.svelte';
+  import ImageLightbox from './ImageLightbox.svelte';
   import KeyBar from './KeyBar.svelte';
   import NavBars from './NavBars.svelte';
   import SearchPalette from './SearchPalette.svelte';
@@ -17,6 +18,14 @@
   import { views } from './client.svelte';
   import { HERE, machines } from './machines.svelte';
   import MachinesPanel from './MachinesPanel.svelte';
+  import {
+    extractImageAt,
+    hasImageAt,
+    isSafeExternalUrl,
+    linkAt,
+    openExternalUrl,
+    openLightboxFromBlob,
+  } from './media.svelte';
   import { openMenu } from './menu.svelte';
   import { mobile, openSide } from './mobile.svelte';
   import { paneAt } from './pane';
@@ -33,9 +42,28 @@
   }
 
   /** Touch on the canvas, and the drawer's swipes with it. Both are inert
-      until a finger arrives, so they go up whatever shape the page is in. */
+      until a finger arrives, so they go up whatever shape the page is in.
+      Also intercepts Cmd+Click / Ctrl+Click on links and inline images like iTerm2. */
   function touch(node: HTMLCanvasElement) {
-    const off = [installTouch(node), installSwipe()];
+    const onPointerDown = (ev: PointerEvent) => {
+      if (ev.button !== 0 || (!ev.metaKey && !ev.ctrlKey)) return;
+      const link = linkAt(ev.clientX, ev.clientY);
+      if (link && isSafeExternalUrl(link)) {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        openExternalUrl(link);
+        return;
+      }
+      if (hasImageAt(ev.clientX, ev.clientY)) {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        void extractImageAt(ev.clientX, ev.clientY).then((res) => {
+          if (res) openLightboxFromBlob(res.blob, res.width, res.height);
+        });
+      }
+    };
+    node.addEventListener('pointerdown', onPointerDown, true);
+    const off = [installTouch(node), installSwipe(), () => node.removeEventListener('pointerdown', onPointerDown, true)];
     return { destroy: () => off.forEach((stop) => stop()) };
   }
 
@@ -77,4 +105,5 @@
 <SearchPalette />
 <SettingsPanel />
 <MachinesPanel />
+<ImageLightbox />
 <Boot />

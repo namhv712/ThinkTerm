@@ -7,6 +7,19 @@
 import { handle } from './client';
 import { refreshViews } from './client.svelte';
 import { hidePanel, runPageItem, spaceMenu } from './machines.svelte';
+import {
+  copyImageBlob,
+  downloadImageBlob,
+  extractImageAt,
+  hasImageAt,
+  isImageUrl,
+  isSafeExternalUrl,
+  linkAt,
+  openExternalUrl,
+  openImageBlobInNewTab,
+  openLightboxFromBlob,
+  openLightboxFromUrl,
+} from './media.svelte';
 import type { MenuItem, MenuOutcome } from './model';
 import { focusTerminal, openSide } from './mobile.svelte';
 
@@ -23,11 +36,30 @@ export const menu = $state({
   path: [] as number[],
   /** The row the keyboard is on, within the innermost panel; -1 for none. */
   selected: -1,
+  /** Tab id currently being renamed inline in TabRow, or null. */
+  renamingTab: null as number | null,
 });
+
+export function startTabRename(tabId: number) {
+  menu.renamingTab = tabId;
+}
+
+export function stopTabRename() {
+  menu.renamingTab = null;
+}
 
 /** The button a menu was opened from, if it was one: a press on it is
     not a press elsewhere, but the same button again (`toggleMenu`). */
 let trigger: Element | null = null;
+let pendingMedia: { x: number; y: number; link: string | null; hasImage: boolean } | null = null;
+
+function mediaItem(id: string, label: string, icon: string): MenuItem {
+  return { id, label, icon, kind: 'item', enabled: true, checked: false, submenu: [] };
+}
+
+function mediaSep(): MenuItem {
+  return { id: '', label: '', icon: null, kind: 'separator', enabled: false, checked: false, submenu: [] };
+}
 
 export function menuTrigger(): Element | null {
   return trigger;
@@ -55,6 +87,35 @@ export function openMenu(kind: string, id: string, clientX: number, clientY: num
   if (!Array.isArray(items) || items.length === 0) return;
   // The Space menu lists every machine's Spaces, as the desktop's does.
   if (kind === 'space') items = spaceMenu(items);
+  pendingMedia = null;
+  if (kind === 'pane') {
+    const link = linkAt(clientX, clientY);
+    const hasImage = hasImageAt(clientX, clientY);
+    if (link || hasImage) {
+      pendingMedia = { x: clientX, y: clientY, link, hasImage };
+      const prefix: MenuItem[] = [];
+      if (link) {
+        if (isSafeExternalUrl(link)) {
+          prefix.push(mediaItem('media:open-link', 'Open Link', 'globe'));
+        }
+        prefix.push(mediaItem('media:copy-link', 'Copy Link', 'link-2'));
+        if (isImageUrl(link)) {
+          prefix.push(mediaItem('media:view-link-image', 'View Image', 'eye'));
+        }
+      }
+      if (hasImage) {
+        if (prefix.length > 0) prefix.push(mediaSep());
+        prefix.push(mediaItem('media:view-image', 'View Image', 'eye'));
+        prefix.push(mediaItem('media:open-image', 'Open Image in New Tab', 'globe'));
+        prefix.push(mediaItem('media:copy-image', 'Copy Image', 'copy'));
+        prefix.push(mediaItem('media:save-image', 'Save Image', 'download'));
+      }
+      if (prefix.length > 0) {
+        prefix.push(mediaSep());
+        items = [...prefix, ...items];
+      }
+    }
+  }
   menu.items = items;
   trigger = from;
   menu.kind = kind;
@@ -65,16 +126,17 @@ export function openMenu(kind: string, id: string, clientX: number, clientY: num
   menu.selected = -1;
 }
 
-/** Close the whole thing; the keyboard goes back to the terminal. */
-export function closeMenu() {
+/** Close the whole thing; optionally hand keyboard focus back to the terminal. */
+export function closeMenu(restoreFocus = true) {
   if (menu.items.length === 0) return;
   trigger = null;
+  pendingMedia = null;
   menu.items = [];
   menu.path = [];
   menu.selected = -1;
   // The menu took focus off the field the terminal types through, so
-  // closing it has to hand focus back or the next key goes nowhere.
-  focusTerminal();
+  // closing it hands focus back unless a rename input is about to take it.
+  if (restoreFocus) focusTerminal();
 }
 
 /** Close the innermost submenu; the whole menu when none is open. */
@@ -91,20 +153,48 @@ export function closeInnermost() {
     that is disabled, and a header or separator do nothing. */
 export function runItem(item: MenuItem) {
   if (item.kind !== 'item' || !item.enabled || item.submenu.length > 0 || item.id === '') return;
+  if (item.id.startsWith('media:')) {
+    const ctx = pendingMedia;
+    closeMenu();
+    if (!ctx) return;
+    if (item.id === 'media:open-link' && ctx.link) {
+      openExternalUrl(ctx.link);
+    } else if (item.id === 'media:copy-link' && ctx.link) {
+      navigator.clipboard?.writeText(ctx.link).catch(() => {});
+    } else if (item.id === 'media:view-link-image' && ctx.link) {
+      openLightboxFromUrl(ctx.link);
+    } else if (ctx.hasImage) {
+      void extractImageAt(ctx.x, ctx.y).then((res) => {
+        if (!res) return;
+        if (item.id === 'media:view-image') openLightboxFromBlob(res.blob, res.width, res.height);
+        else if (item.id === 'media:open-image') openImageBlobInNewTab(res.blob);
+        else if (item.id === 'media:copy-image') void copyImageBlob(res.blob);
+        else if (item.id === 'media:save-image') downloadImageBlob(res.blob);
+      });
+    }
+    return;
+  }
+  if (item.id.startsWith('rename-tab:')) {
+    const tabId = Number(item.id.slice('rename-tab:'.length));
+    closeMenu(false);
+    if (Number.isFinite(tabId)) startTabRename(tabId);
+    return;
+  }
   if (runPageItem(item.id)) {
     closeMenu();
     return;
   }
   const client = handle.client;
   if (!client) return;
+  const opensInlineInput = item.id.startsWith('rename-');
   let outcome: MenuOutcome;
   try {
     outcome = JSON.parse(client.menu_action(item.id)) as MenuOutcome;
   } catch {
-    closeMenu();
+    closeMenu(!opensInlineInput);
     return;
   }
-  closeMenu();
+  closeMenu(!opensInlineInput);
   if (!outcome.handled) return;
   // Another Space, or a new one, puts the Remote Hosts page behind its
   // terminal, as switching Spaces does on the desktop -- and on a phone,

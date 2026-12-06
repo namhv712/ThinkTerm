@@ -415,6 +415,34 @@ impl crate::TermWindow {
                     window.invalidate();
                 }
             }
+            crate::termwindow::ContextMenuApplicationAction::OpenLink {
+                uri,
+                pane_id,
+                anchor,
+            } => {
+                if crate::termwindow::link_open::classify(&uri)
+                    == crate::termwindow::link_open::LinkOpen::Direct
+                {
+                    wezterm_open_url::open_url(&uri);
+                } else {
+                    self.open_terminal_link(uri, anchor, pane_id);
+                }
+            }
+            crate::termwindow::ContextMenuApplicationAction::CopyLink(uri) => {
+                self.copy_to_clipboard(
+                    config::keyassignment::ClipboardCopyDestination::Clipboard,
+                    uri,
+                );
+            }
+            crate::termwindow::ContextMenuApplicationAction::OpenTerminalImage(img) => {
+                crate::termwindow::link_open::open_terminal_image_externally(img);
+            }
+            crate::termwindow::ContextMenuApplicationAction::CopyTerminalImage(img) => {
+                crate::termwindow::link_open::copy_terminal_image_to_clipboard(img);
+            }
+            crate::termwindow::ContextMenuApplicationAction::SaveTerminalImage(img) => {
+                crate::termwindow::link_open::save_terminal_image_to_downloads(img);
+            }
             crate::termwindow::ContextMenuApplicationAction::Note(command) => {
                 // The menu came from the preview being edited, or the Note.
                 if self.right_sidebar_markdown_preview_focused() {

@@ -135,10 +135,30 @@ pub struct Config {
     tallest_rows: Cell<usize>,
 }
 
+fn default_hyperlink_rules() -> Vec<termwiz::hyperlink::Rule> {
+    use termwiz::hyperlink::{
+        Rule, CLOSING_PARENTHESIS_HYPERLINK_PATTERN, GENERIC_HYPERLINK_PATTERN,
+    };
+    let mut rules = Vec::new();
+    for rule in [
+        Rule::with_highlight(r"\((\w+://\S+)\)", "$1", 1),
+        Rule::with_highlight(r"\[(\w+://\S+)\]", "$1", 1),
+        Rule::with_highlight(r"<(\w+://\S+)>", "$1", 1),
+        Rule::new(CLOSING_PARENTHESIS_HYPERLINK_PATTERN, "$0"),
+        Rule::new(GENERIC_HYPERLINK_PATTERN, "$0"),
+        Rule::new(r"\b\w+@[\w-]+(\.[\w-]+)+\b", "mailto:$0"),
+    ] {
+        if let Ok(rule) = rule {
+            rules.push(rule);
+        }
+    }
+    rules
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
-            rules: Arc::new(Vec::new()),
+            rules: Arc::new(default_hyperlink_rules()),
             prefetch: Cell::new(Prefetch::PAGE),
             tallest_rows: Cell::new(0),
         }

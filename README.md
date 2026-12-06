@@ -33,6 +33,8 @@ Built on upstream [RoversX/ThinkTerm](https://github.com/RoversX/ThinkTerm) (`0.
 - **Custom web port & HTTPS toggle in Settings → Web** — Pick your listen port and toggle built-in HTTPS on or off right in the desktop UI (works cleanly with LAN access, reverse proxies, and Cloudflare Tunnels).
 - **Shared multi-device access by default** — Desktop and browser sessions join together in shared (`TmuxLatest`) mode without blocking takeover overlays; whichever device you interact with takes over the PTY size so terminal content reflows to your active screen.
 - **Draggable vertical content scroll slider (Web UI)** — Mouse- and touch-friendly right-edge slider per pane that scrubs scrollback in normal shells and streams scroll events into TUI / alt-screen apps (Claude Code, Codex, vim, tmux, less). Automatically hidden when a pane has no scrollable content.
+- **iTerm2-style link & inline image actions (Desktop + Web)** — `Cmd+Click` / `Ctrl+Click` or right-click any link or inline terminal image (Kitty, iTerm2, Sixel) to **Open Link**, **Copy Link**, **View Image** (full-size web lightbox / macOS Preview), **Copy Image**, **Open Externally**, or **Save Image**.
+- **Inline tab & workspace rename on Web** — Right-click (or double-click) any tab title, workspace, thread, or Space in the web UI to rename it inline and sync with the server.
 - **Crisp macOS Retina text** — Fixes `CAMetalLayer` backing scale across display changes and enables `Light` hinting + FreeType stem darkening by default on macOS.
 - **Cache-safe WebAssembly reloads** — Pairs `pkg/thinkterm_web.js` and `pkg/thinkterm_web_bg.wasm` with a build-time SHA-256 query hash and `no-store` headers so CDN/browser caches never break with WASM/JS mismatches after rebuilds.
 

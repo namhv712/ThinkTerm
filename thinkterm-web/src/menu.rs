@@ -65,6 +65,7 @@ pub enum MenuAction {
     CloseTabsLeft(TabId),
     CloseTabsRight(TabId),
     CloseOtherTabs(TabId),
+    RenameTab(TabId),
     NewTabRight,
     Zoom(PaneId),
     Pin(String, bool),
@@ -111,6 +112,7 @@ impl MenuAction {
             MenuAction::CloseTabsLeft(t) => format!("close-tabs-left:{t}"),
             MenuAction::CloseTabsRight(t) => format!("close-tabs-right:{t}"),
             MenuAction::CloseOtherTabs(t) => format!("close-other-tabs:{t}"),
+            MenuAction::RenameTab(t) => format!("rename-tab:{t}"),
             MenuAction::NewTabRight => "new-tab-right".into(),
             MenuAction::Zoom(p) => format!("zoom:{p}"),
             MenuAction::Pin(id, true) => format!("pin:{id}"),
@@ -133,51 +135,53 @@ impl MenuAction {
     }
 
     pub fn parse(id: &str) -> Option<Self> {
-        let mut parts = id.splitn(3, ':');
-        let verb = parts.next()?;
-        let arg = parts.next();
-        let rest = parts.next();
+        let (verb, tail) = match id.split_once(':') {
+            Some((v, rest)) => (v, Some(rest)),
+            None => (id, None),
+        };
         let num = |s: Option<&str>| s.and_then(|s| s.parse::<usize>().ok());
         let text = |s: Option<&str>| s.filter(|s| !s.is_empty()).map(str::to_string);
         Some(match verb {
             "copy" => MenuAction::Copy,
             "paste" => MenuAction::Paste,
             "split" => {
-                let side = match arg? {
+                let (side, pane) = tail?.split_once(':')?;
+                let side = match side {
                     "right" => Side::Right,
                     "left" => Side::Left,
                     "down" => Side::Down,
                     "up" => Side::Up,
                     _ => return None,
                 };
-                MenuAction::Split { pane: num(rest)?, side }
+                MenuAction::Split { pane: pane.parse().ok()?, side }
             }
-            "access" => MenuAction::FrontendAccess(match arg? {
+            "access" => MenuAction::FrontendAccess(match tail? {
                 "shared" => FrontendAccessMode::TmuxLatest,
                 "handoff" => FrontendAccessMode::Handoff,
                 _ => return None,
             }),
-            "close-tabs-left" => MenuAction::CloseTabsLeft(num(arg)?),
-            "close-tabs-right" => MenuAction::CloseTabsRight(num(arg)?),
-            "close-other-tabs" => MenuAction::CloseOtherTabs(num(arg)?),
+            "close-tabs-left" => MenuAction::CloseTabsLeft(num(tail)?),
+            "close-tabs-right" => MenuAction::CloseTabsRight(num(tail)?),
+            "close-other-tabs" => MenuAction::CloseOtherTabs(num(tail)?),
+            "rename-tab" => MenuAction::RenameTab(num(tail)?),
             "new-tab-right" => MenuAction::NewTabRight,
-            "zoom" => MenuAction::Zoom(num(arg)?),
-            "pin" => MenuAction::Pin(text(arg)?, true),
-            "unpin" => MenuAction::Pin(text(arg)?, false),
-            "rename-thread" => MenuAction::RenameThread(text(arg)?),
-            "delete-thread" => MenuAction::DeleteThread(text(arg)?),
-            "unread" => MenuAction::MarkUnread(text(arg)?),
-            "rename-project" => MenuAction::RenameProject(text(arg)?),
-            "new-thread" => MenuAction::NewThread(text(arg)?),
-            "collapse" => MenuAction::ToggleCollapsed(text(arg)?),
-            "archive" => MenuAction::ArchiveProject(text(arg)?),
-            "remove-project" => MenuAction::RemoveProject(text(arg)?),
-            "unarchive" => MenuAction::UnarchiveProject(text(arg)?),
+            "zoom" => MenuAction::Zoom(num(tail)?),
+            "pin" => MenuAction::Pin(text(tail)?, true),
+            "unpin" => MenuAction::Pin(text(tail)?, false),
+            "rename-thread" => MenuAction::RenameThread(text(tail)?),
+            "delete-thread" => MenuAction::DeleteThread(text(tail)?),
+            "unread" => MenuAction::MarkUnread(text(tail)?),
+            "rename-project" => MenuAction::RenameProject(text(tail)?),
+            "new-thread" => MenuAction::NewThread(text(tail)?),
+            "collapse" => MenuAction::ToggleCollapsed(text(tail)?),
+            "archive" => MenuAction::ArchiveProject(text(tail)?),
+            "remove-project" => MenuAction::RemoveProject(text(tail)?),
+            "unarchive" => MenuAction::UnarchiveProject(text(tail)?),
             "show-archived" => MenuAction::ShowArchived,
-            "space" => MenuAction::SwitchSpace(text(arg)?),
+            "space" => MenuAction::SwitchSpace(text(tail)?),
             "new-space" => MenuAction::NewSpace,
-            "rename-space" => MenuAction::RenameSpace(text(arg)?),
-            "delete-space" => MenuAction::DeleteSpace(text(arg)?),
+            "rename-space" => MenuAction::RenameSpace(text(tail)?),
+            "delete-space" => MenuAction::DeleteSpace(text(tail)?),
             _ => return None,
         })
     }
@@ -217,7 +221,10 @@ pub fn for_pane(pane: PaneId, access: Option<FrontendAccessMode>) -> Vec<MenuIte
 /// `count` in its window, showing `active_pane`. Rename and Move need
 /// PDUs the server does not have and are left out.
 pub fn for_tab(tab: TabId, index: usize, count: usize, active_pane: PaneId) -> Vec<MenuItem> {
-    let mut items = Vec::new();
+    let mut items = vec![
+        MenuItem::item(MenuAction::RenameTab(tab), "Rename Tab".into(), Some("pencil")),
+        MenuItem::separator(),
+    ];
     let mut close = Vec::new();
     if index > 0 {
         close.push(MenuItem::item(MenuAction::CloseTabsLeft(tab), tr("menu-close-tabs-left"), Some("x")));
@@ -429,13 +436,24 @@ mod tests {
 
     #[test]
     fn the_tab_menu_offers_only_the_closes_that_exist() {
-        assert_eq!(labels(&for_tab(1, 0, 1, 9)), ["New Terminal Tab to Right", "—", "Zoom Pane"]);
+        assert_eq!(
+            labels(&for_tab(1, 0, 1, 9)),
+            ["Rename Tab", "—", "New Terminal Tab to Right", "—", "Zoom Pane"]
+        );
         assert_eq!(
             labels(&for_tab(1, 0, 3, 9)),
-            ["Close Tabs to Right", "Close Other Tabs", "—", "New Terminal Tab to Right", "—", "Zoom Pane"]
+            ["Rename Tab", "—", "Close Tabs to Right", "Close Other Tabs", "—", "New Terminal Tab to Right", "—", "Zoom Pane"]
         );
-        assert_eq!(labels(&for_tab(1, 2, 3, 9))[0], "Close Tabs to Left");
-        assert_eq!(labels(&for_tab(1, 1, 3, 9))[..3], ["Close Tabs to Left", "Close Tabs to Right", "Close Other Tabs"]);
+        assert_eq!(labels(&for_tab(1, 2, 3, 9))[2], "Close Tabs to Left");
+        assert_eq!(
+            labels(&for_tab(1, 1, 3, 9))[2..5],
+            ["Close Tabs to Left", "Close Tabs to Right", "Close Other Tabs"]
+        );
+        assert_eq!(MenuAction::parse("rename-tab:42"), Some(MenuAction::RenameTab(42)));
+        assert_eq!(
+            MenuAction::parse("rename-project:space:proj:1"),
+            Some(MenuAction::RenameProject("space:proj:1".into()))
+        );
     }
 
     #[test]

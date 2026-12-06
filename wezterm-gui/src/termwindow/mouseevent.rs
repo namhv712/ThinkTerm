@@ -9798,7 +9798,7 @@ impl super::TermWindow {
         use crate::native_settings::NativeRightClick;
         let assignments = match right_click_mode(modifiers) {
             NativeRightClick::Menu => {
-                let items = self.terminal_context_menu_items();
+                let items = self.terminal_context_menu_items(pane, coords);
                 self.show_term_context_menu(context, coords, items);
                 return;
             }
@@ -9825,7 +9825,11 @@ impl super::TermWindow {
         }
     }
 
-    fn terminal_context_menu_items(&mut self) -> Vec<ContextMenuItem> {
+    fn terminal_context_menu_items(
+        &mut self,
+        pane: &Arc<dyn Pane>,
+        coords: ::window::Point,
+    ) -> Vec<ContextMenuItem> {
         fn split_item(
             label: String,
             icon: ContextMenuIcon,
@@ -9844,7 +9848,60 @@ impl super::TermWindow {
         }
 
         self.begin_context_menu_application_actions();
-        let mut items = vec![
+        let mut items = Vec::new();
+        if let Some(link) = self.current_highlight.as_ref().cloned() {
+            let uri = link.uri().to_string();
+            items.push(self.context_menu_application_item_with_icon(
+                "Open Link".to_string(),
+                ContextMenuIcon::ExternalLink,
+                crate::termwindow::ContextMenuApplicationAction::OpenLink {
+                    uri: uri.clone(),
+                    pane_id: pane.pane_id(),
+                    anchor: coords,
+                },
+                true,
+            ));
+            items.push(self.context_menu_application_item_with_icon(
+                "Copy Link".to_string(),
+                ContextMenuIcon::Copy,
+                crate::termwindow::ContextMenuApplicationAction::CopyLink(uri),
+                true,
+            ));
+            items.push(ContextMenuItem::Separator);
+        }
+        let img_under_cursor = self
+            .pane_state(pane.pane_id())
+            .mouse_terminal_coords
+            .as_ref()
+            .and_then(|(click, stable_row)| {
+                crate::termwindow::link_open::image_data_at_cell(pane, *stable_row, click.column)
+            });
+        if let Some(img) = img_under_cursor {
+            items.push(self.context_menu_application_item_with_icon(
+                "Open Image Externally".to_string(),
+                ContextMenuIcon::ExternalLink,
+                crate::termwindow::ContextMenuApplicationAction::OpenTerminalImage(Arc::clone(
+                    &img,
+                )),
+                true,
+            ));
+            items.push(self.context_menu_application_item_with_icon(
+                "Copy Image".to_string(),
+                ContextMenuIcon::Copy,
+                crate::termwindow::ContextMenuApplicationAction::CopyTerminalImage(Arc::clone(
+                    &img,
+                )),
+                true,
+            ));
+            items.push(self.context_menu_application_item_with_icon(
+                "Save Image to Downloads".to_string(),
+                ContextMenuIcon::File,
+                crate::termwindow::ContextMenuApplicationAction::SaveTerminalImage(img),
+                true,
+            ));
+            items.push(ContextMenuItem::Separator);
+        }
+        items.extend(vec![
             ContextMenuItem::item_with_icon(
                 crate::i18n::tr("menu-copy"),
                 ContextMenuIcon::Copy,
@@ -9894,7 +9951,7 @@ impl super::TermWindow {
                 ContextMenuIcon::Refresh,
                 KeyAssignment::ResetTerminal,
             ),
-        ];
+        ]);
         let current_mode = self
             .active_frontend_access_state()
             .map(|state| state.mode)

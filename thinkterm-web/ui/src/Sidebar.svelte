@@ -73,10 +73,43 @@
     }
   }
 
+  let renameMountedAt = 0;
+
   /** The field is opened to be typed in, over a name that is being replaced. */
   function typeHere(node: HTMLInputElement) {
+    renameMountedAt = performance.now();
+    renameDone = false;
     node.focus();
     node.select();
+    // Re-assert focus on the next frame in case a closing context menu just
+    // moved focus away during the same click tick.
+    const raf = requestAnimationFrame(() => {
+      if (node.isConnected) {
+        node.focus();
+        node.select();
+      }
+    });
+    return { destroy: () => cancelAnimationFrame(raf) };
+  }
+
+  let renameDone = false;
+  function onRenameBlur(ev: FocusEvent) {
+    if (renameDone) {
+      renameDone = false;
+      return;
+    }
+    const input = ev.currentTarget;
+    if (!(input instanceof HTMLInputElement)) return;
+    if (performance.now() - renameMountedAt < 100) {
+      requestAnimationFrame(() => {
+        if (input.isConnected) {
+          input.focus();
+          input.select();
+        }
+      });
+      return;
+    }
+    sideKey('Enter', input.value);
   }
 
   // A refused path keeps the field, so nothing is retyped; the caret goes
@@ -110,6 +143,9 @@
   function onClick(ev: MouseEvent) {
     const target = ev.target;
     if (!(target instanceof Element)) return;
+    // Never let clicks inside an active inline rename or workspace-path input
+    // bubble up to the row handler (which would cancel editing).
+    if (target.closest('input, select, textarea')) return;
     const hit = target.closest('[data-action],[data-thread],[data-window],[data-project]');
     if (!hit) return;
     const thread = hit.getAttribute('data-thread');
@@ -176,6 +212,13 @@
   function onMenu(ev: MouseEvent) {
     const target = ev.target;
     if (!(target instanceof Element)) return;
+    if (target.closest('input, select, textarea')) return;
+    const space = target.closest('.row.space');
+    if (space) {
+      ev.preventDefault();
+      openMenu('space', '', ev.clientX, ev.clientY, space);
+      return;
+    }
     const row = target.closest('.row.thread[data-thread],.row.project[data-project]');
     if (!row) return;
     ev.preventDefault();
@@ -198,6 +241,7 @@
     if (!(input instanceof HTMLInputElement)) return;
     if (ev.key === 'Enter' || ev.key === 'Escape') {
       ev.preventDefault();
+      renameDone = true;
       sideKey(ev.key, input.value);
     }
   }
@@ -441,7 +485,7 @@
   <div class="list">
     {#each rows as row (key(row))}
       {#if row.kind === 'space'}
-        <div class="row space" class:remote={machine !== ''} class:down={machineState !== '' || waiting !== null} data-action={editingSpace(row.id) ? undefined : 'space-menu'} title={machineState !== '' ? `${machine} · ${machineState}` : waiting ? `${waiting.label} · ${s('web-machines-needs-you')}` : s('web-tip-space')}>{@html machineState !== '' || waiting ? circleAlert : machine === '' ? layers : server}{#if editingSpace(row.id)}<input class="rename" value={row.name} spellcheck="false" use:typeHere>{:else}<span class="t">{#if machine !== ''}<span class="machine">{machine}</span><span class="sn">{row.name}</span>{:else}{row.name}{/if}</span>{/if}<span class="act">{@html ellipsis}</span></div>
+        <div class="row space" class:remote={machine !== ''} class:down={machineState !== '' || waiting !== null} data-action={editingSpace(row.id) ? undefined : 'space-menu'} title={machineState !== '' ? `${machine} · ${machineState}` : waiting ? `${waiting.label} · ${s('web-machines-needs-you')}` : s('web-tip-space')}>{@html machineState !== '' || waiting ? circleAlert : machine === '' ? layers : server}{#if editingSpace(row.id)}<input class="rename" value={row.name} spellcheck="false" use:typeHere onblur={onRenameBlur}>{:else}<span class="t">{#if machine !== ''}<span class="machine">{machine}</span><span class="sn">{row.name}</span>{:else}{row.name}{/if}</span>{/if}<span class="act">{@html ellipsis}</span></div>
       {:else if row.kind === 'new-thread'}
         <div class="top"><div class="pill" data-action="new-thread" title={s('web-tip-new-thread')}>{@html circlePlus}<span>{s('sidebar-new-thread')}</span></div><span class="act round" data-action="notifications" title={s('tooltip-sidebar-notifications')}>{@html bell}</span></div>
       {:else if row.kind === 'pinned'}
@@ -473,9 +517,9 @@
       {:else if row.kind === 'project' && row.archived}
         <div class="row project archived" data-project={row.id} title={row.path}>{@html archive}<span class="t">{row.name}</span><span class="hov"><span class="act" data-action="unarchive" data-project={row.id} title={s('web-tip-restore')}>{@html archiveRestore}</span></span></div>
       {:else if row.kind === 'project'}
-        <div class="row project" data-project={row.id} title={row.path}><span class="chev">{@html row.collapsed ? chevronRight : chevronDown}</span>{@html row.collapsed ? folder : folderOpen}{#if editingProject(row.id)}<input class="rename" value={row.name} spellcheck="false" use:typeHere>{:else}<span class="t" data-action="rename-project" data-project={row.id}>{row.name}</span>{/if}<span class="hov"><span class="act" data-action="archive" data-project={row.id} title={s('web-tip-archive')}>{@html archive}</span></span><span class="act round" data-action="new-thread" data-project={row.id} title={s('web-tip-new-thread-here')}>{@html plus}</span></div>
+        <div class="row project" data-project={row.id} title={row.path}><span class="chev">{@html row.collapsed ? chevronRight : chevronDown}</span>{@html row.collapsed ? folder : folderOpen}{#if editingProject(row.id)}<input class="rename" value={row.name} spellcheck="false" use:typeHere onblur={onRenameBlur}>{:else}<span class="t" data-action="rename-project" data-project={row.id}>{row.name}</span>{/if}<span class="hov"><span class="act" data-action="archive" data-project={row.id} title={s('web-tip-archive')}>{@html archive}</span></span><span class="act round" data-action="new-thread" data-project={row.id} title={s('web-tip-new-thread-here')}>{@html plus}</span></div>
       {:else if row.kind === 'thread'}
-        <div class="row thread" class:selected={row.selected} data-thread={row.id}>{#if row.status === 'Running'}<span class="st spin">{@html loaderCircle}</span>{:else if row.status === 'NeedsAttention'}<span class="st alert">{@html circleAlert}</span>{:else if row.status === 'Done'}<span class="st done">{@html circleCheck}</span>{:else}<span class="st dot {row.dot.toLowerCase()}"></span>{/if}{#if editingThread(row.id)}<input class="rename" value={row.name} spellcheck="false" use:typeHere>{:else}<span class="t" data-action="rename-thread" data-thread={row.id}>{row.name}</span>{/if}<span class="hov"><span
+        <div class="row thread" class:selected={row.selected} data-thread={row.id}>{#if row.status === 'Running'}<span class="st spin">{@html loaderCircle}</span>{:else if row.status === 'NeedsAttention'}<span class="st alert">{@html circleAlert}</span>{:else if row.status === 'Done'}<span class="st done">{@html circleCheck}</span>{:else}<span class="st dot {row.dot.toLowerCase()}"></span>{/if}{#if editingThread(row.id)}<input class="rename" value={row.name} spellcheck="false" use:typeHere onblur={onRenameBlur}>{:else}<span class="t" data-action="rename-thread" data-thread={row.id}>{row.name}</span>{/if}<span class="hov"><span
               class="act"
               data-action={row.pinned ? 'unpin' : 'pin'}
               data-thread={row.id}

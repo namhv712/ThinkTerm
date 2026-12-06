@@ -91,6 +91,45 @@ impl Client {
         self.app.scroll_content(pane as usize, lines);
     }
 
+    /// Rename a terminal tab's title on the server.
+    pub fn rename_tab(&self, tab_id: u32, title: String) {
+        self.app.rename_tab(tab_id as usize, title);
+    }
+
+    /// Hyperlink (OSC 8 or URL rule) under canvas client coordinates `(x, y)`.
+    pub fn link_at(&self, x: f64, y: f64) -> Option<String> {
+        self.app.link_at(x, y)
+    }
+
+    /// Whether an inline terminal image lies under canvas client coordinates `(x, y)`.
+    pub fn has_image_at(&self, x: f64, y: f64) -> bool {
+        self.app.has_image_at(x, y)
+    }
+
+    /// Raw image payload (`{ kind: "encoded", bytes }` or `{ kind: "rgba", width, height, data }`)
+    /// under canvas client coordinates `(x, y)`, or `null` if none.
+    pub fn image_at(&self, x: f64, y: f64) -> JsValue {
+        let Some(img) = self.app.image_at(x, y) else {
+            return JsValue::NULL;
+        };
+        let obj = js_sys::Object::new();
+        match img {
+            crate::app::ExtractedImage::Encoded(bytes) => {
+                let arr = js_sys::Uint8Array::from(bytes.as_slice());
+                let _ = js_sys::Reflect::set(&obj, &"kind".into(), &"encoded".into());
+                let _ = js_sys::Reflect::set(&obj, &"bytes".into(), &arr.into());
+            }
+            crate::app::ExtractedImage::Rgba { width, height, data } => {
+                let arr = js_sys::Uint8Array::from(data.as_slice());
+                let _ = js_sys::Reflect::set(&obj, &"kind".into(), &"rgba".into());
+                let _ = js_sys::Reflect::set(&obj, &"width".into(), &JsValue::from(width));
+                let _ = js_sys::Reflect::set(&obj, &"height".into(), &JsValue::from(height));
+                let _ = js_sys::Reflect::set(&obj, &"data".into(), &arr.into());
+            }
+        }
+        obj.into()
+    }
+
     /// The page put this machine's terminal on show (`true`) or behind
     /// another machine's. Hidden, it keeps its sessions but does not paint.
     pub fn set_shown(&self, shown: bool) {

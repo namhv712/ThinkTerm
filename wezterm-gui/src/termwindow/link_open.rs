@@ -621,6 +621,191 @@ fn mark_as_downloaded(path: &Path) {
     let _ = path;
 }
 
+/// Find the topmost inline image attachment (iTerm2 OSC 1337, Sixel, Kitty inline)
+/// at `(stable_row, column)` in `pane`, if any.
+pub(crate) fn image_data_at_cell(
+    pane: &Arc<dyn Pane>,
+    stable_row: wezterm_term::StableRowIndex,
+    column: usize,
+) -> Option<Arc<termwiz::image::ImageData>> {
+    struct FindImage {
+        stable_row: wezterm_term::StableRowIndex,
+        column: usize,
+        found: Option<Arc<termwiz::image::ImageData>>,
+    }
+    impl mux::pane::WithPaneLines for FindImage {
+        fn with_lines_mut(
+            &mut self,
+            stable_top: wezterm_term::StableRowIndex,
+            lines: &mut [&mut termwiz::surface::Line],
+        ) {
+            if stable_top == self.stable_row {
+                if let Some(line) = lines.first() {
+                    if let Some(cell) = line.get_cell(self.column) {
+                        if let Some(images) = cell.attrs().images() {
+                            if let Some(last) = images.last() {
+                                self.found = Some(Arc::clone(last.image_data()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut finder = FindImage {
+        stable_row,
+        column,
+        found: None,
+    };
+    pane.with_lines_mut(stable_row..stable_row + 1, &mut finder);
+    finder.found
+}
+
+fn sniff_image_ext(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        "jpg"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "gif"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        "png"
+    }
+}
+
+fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    use image::ImageEncoder;
+    let mut out = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut out);
+    encoder
+        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+        .ok()?;
+    Some(out)
+}
+
+fn encode_image_bytes(img: &termwiz::image::ImageData) -> Option<(Vec<u8>, &'static str)> {
+    use termwiz::image::ImageDataType;
+    match &*img.data() {
+        ImageDataType::EncodedFile(bytes) if !bytes.is_empty() => {
+            Some((bytes.clone(), sniff_image_ext(bytes)))
+        }
+        ImageDataType::EncodedLease(lease) => {
+            let bytes = lease.get_data().ok()?;
+            if bytes.is_empty() {
+                return None;
+            }
+            let ext = sniff_image_ext(&bytes);
+            Some((bytes, ext))
+        }
+        ImageDataType::Rgba8 {
+            width,
+            height,
+            data,
+            ..
+        } if *width > 0 && *height > 0 && !data.is_empty() => {
+            encode_rgba8_png(*width, *height, data).map(|b| (b, "png"))
+        }
+        ImageDataType::AnimRgba8 {
+            width,
+            height,
+            frames,
+            ..
+        } if *width > 0 && *height > 0 && !frames.is_empty() => {
+            encode_rgba8_png(*width, *height, &frames[0]).map(|b| (b, "png"))
+        }
+        _ => None,
+    }
+}
+
+fn encode_image_png_bytes(img: &termwiz::image::ImageData) -> Option<Vec<u8>> {
+    let (bytes, ext) = encode_image_bytes(img)?;
+    if ext == "png" {
+        return Some(bytes);
+    }
+    let decoded = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    encode_rgba8_png(decoded.width(), decoded.height(), decoded.as_raw())
+}
+
+pub(crate) fn open_terminal_image_externally(img: Arc<termwiz::image::ImageData>) {
+    std::thread::spawn(move || {
+        let Some((bytes, ext)) = encode_image_bytes(&img) else {
+            log::warn!("failed to encode terminal image for external viewer");
+            return;
+        };
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("thinkterm-image-{ts}.{ext}"));
+        if let Err(err) = std::fs::write(&path, &bytes) {
+            log::warn!("failed to write temp terminal image {}: {err:#}", path.display());
+            return;
+        }
+        wezterm_open_url::open_url(&path.to_string_lossy());
+    });
+}
+
+pub(crate) fn copy_terminal_image_to_clipboard(img: Arc<termwiz::image::ImageData>) {
+    std::thread::spawn(move || {
+        let Some(png) = encode_image_png_bytes(&img) else {
+            log::warn!("failed to encode terminal image as PNG for clipboard");
+            return;
+        };
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("thinkterm-clipboard-{ts}.png"));
+        if let Err(err) = std::fs::write(&path, &png) {
+            log::warn!("failed to write temp clipboard image: {err:#}");
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let escaped = path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+            let script = format!(
+                "set the clipboard to (read (POSIX file \"{escaped}\") as «class PNGf»)"
+            );
+            if let Err(err) = std::process::Command::new("osascript")
+                .arg("-e")
+                .arg(&script)
+                .status()
+            {
+                log::warn!("failed to copy image via osascript: {err:#}");
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    });
+}
+
+pub(crate) fn save_terminal_image_to_downloads(img: Arc<termwiz::image::ImageData>) {
+    std::thread::spawn(move || {
+        let Some((bytes, ext)) = encode_image_bytes(&img) else {
+            log::warn!("failed to encode terminal image for saving");
+            return;
+        };
+        let downloads = dirs_next::download_dir()
+            .or_else(dirs_next::home_dir)
+            .unwrap_or_else(std::env::temp_dir);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = downloads.join(format!("thinkterm-image-{ts}.{ext}"));
+        if let Err(err) = std::fs::write(&path, &bytes) {
+            log::warn!("failed to save terminal image {}: {err:#}", path.display());
+            return;
+        }
+        log::info!("saved terminal image to {}", path.display());
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open").arg("-R").arg(&path).spawn();
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

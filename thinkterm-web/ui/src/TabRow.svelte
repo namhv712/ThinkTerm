@@ -3,11 +3,13 @@
   // window, the Remote Hosts tab when it is open, the new-tab button and the
   // right panel's toggle. What `chrome::TabStrip::render` drew.
   import { onChromeClick } from './chrome';
+  import { handle } from './client';
   import { s, views } from './client.svelte';
   import { iconByName, link2, panelLeft, panelRight, plus, puzzle, squareTerminal, x } from './icons';
   import { closePanel, hidePanel, machines, openPanel } from './machines.svelte';
+  import { focusTerminal } from './mobile.svelte';
   import { iconClass } from './tabicons.svelte';
-  import { openMenu } from './menu.svelte';
+  import { menu, openMenu, startTabRename, stopTabRename } from './menu.svelte';
   import { armDrag } from './drag.svelte';
   import { short } from './title';
 
@@ -16,6 +18,68 @@
   /** The card heading every tab, the terminal's; none with icons off. */
   const icon = $derived(iconClass(views.tabs?.icon));
 
+  let tabRenameDone = false;
+  let tabRenameMountedAt = 0;
+
+  function focusRename(node: HTMLInputElement) {
+    tabRenameMountedAt = performance.now();
+    tabRenameDone = false;
+    node.focus();
+    node.select();
+    const raf = requestAnimationFrame(() => {
+      if (node.isConnected) {
+        node.focus();
+        node.select();
+      }
+    });
+    return { destroy: () => cancelAnimationFrame(raf) };
+  }
+
+  function commitTabRename(tabId: number, value: string) {
+    const trimmed = value.trim();
+    stopTabRename();
+    if (trimmed !== '') {
+      const client = handle.client as { rename_tab?: (tab_id: number, title: string) => void } | null;
+      client?.rename_tab?.(tabId, trimmed);
+    }
+    focusTerminal();
+  }
+
+  function onRenameKeydown(ev: KeyboardEvent, tabId: number) {
+    ev.stopPropagation();
+    const input = ev.currentTarget;
+    if (!(input instanceof HTMLInputElement)) return;
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      tabRenameDone = true;
+      commitTabRename(tabId, input.value);
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
+      tabRenameDone = true;
+      stopTabRename();
+      focusTerminal();
+    }
+  }
+
+  function onRenameBlur(ev: FocusEvent, tabId: number) {
+    if (tabRenameDone) {
+      tabRenameDone = false;
+      return;
+    }
+    const input = ev.currentTarget;
+    if (!(input instanceof HTMLInputElement)) return;
+    if (performance.now() - tabRenameMountedAt < 100) {
+      requestAnimationFrame(() => {
+        if (input.isConnected) {
+          input.focus();
+          input.select();
+        }
+      });
+      return;
+    }
+    commitTabRename(tabId, input.value);
+  }
+
   // The Remote Hosts tab is the page's own, not the wasm's: its capsule
   // puts the page on show and its close button closes it. Any other tab --
   // or a new one -- puts the page behind the terminal and keeps its tab, as
@@ -23,11 +87,20 @@
   function onClick(ev: MouseEvent) {
     const target = ev.target;
     if (target instanceof Element) {
+      if (target.closest('input.rename')) return;
       if (target.closest('[data-page-tab]')) {
         if (target.closest('.x')) closePanel();
         else if (!machines.panel) openPanel();
         ev.preventDefault();
         return;
+      }
+      if (ev.detail >= 2 && target.closest('.tab .t')) {
+        const id = Number(target.closest('.tab')?.getAttribute('data-tab'));
+        if (Number.isFinite(id)) {
+          ev.preventDefault();
+          startTabRename(id);
+          return;
+        }
       }
       if (target.closest('.tab, [data-action=new-tab]') && !target.closest('.x')) hidePanel();
     }
@@ -53,7 +126,7 @@
   // a press that never travels is still the click that switches tab.
   function onPointerDown(ev: PointerEvent) {
     const target = ev.target;
-    if (!(target instanceof Element) || target.closest('.x')) return;
+    if (!(target instanceof Element) || target.closest('.x, input.rename')) return;
     const cap = target.closest('.tab');
     const id = cap?.getAttribute('data-tab');
     if (!cap || id === null || id === undefined) return;
@@ -72,7 +145,7 @@
   <span class="strip">
   {#each tabs as tab (tab.tab)}
     <span class="tab" class:current={tab.current && !machines.panel} data-pane={tab.target} data-tab={tab.tab} title={tab.title}>
-      {#if tab.page}{@html iconByName(tab.page) ?? puzzle}{:else if icon}<span class="ticon {icon}"><i></i></span>{:else}{@html squareTerminal}{/if}<span class="t">{short(tab.label)}</span><span
+      {#if tab.page}{@html iconByName(tab.page) ?? puzzle}{:else if icon}<span class="ticon {icon}"><i></i></span>{:else}{@html squareTerminal}{/if}{#if menu.renamingTab === tab.tab}<input class="rename" value={tab.label} spellcheck="false" use:focusRename onkeydown={(ev) => onRenameKeydown(ev, tab.tab)} onblur={(ev) => onRenameBlur(ev, tab.tab)}>{:else}<span class="t">{short(tab.label)}</span>{/if}<span
         class="x"
         class:danger={controls?.closing === tab.tab}
         data-action="close-tab"
