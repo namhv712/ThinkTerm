@@ -2153,6 +2153,14 @@ pub(crate) struct NativeWebSettings {
     pub(crate) password_hash: Option<String>,
     /// Custom TCP port for the web listener (`None` uses the configured/default 8088).
     pub(crate) port: Option<u16>,
+    /// Serve the web interface over HTTPS (self-signed cert when none is configured)
+    /// or plain HTTP when turned off (e.g. local use or behind a TLS reverse proxy).
+    #[serde(default = "default_web_https")]
+    pub(crate) https: bool,
+}
+
+fn default_web_https() -> bool {
+    true
 }
 
 impl Default for NativeWebSettings {
@@ -2163,6 +2171,7 @@ impl Default for NativeWebSettings {
             relay: false,
             password_hash: None,
             port: None,
+            https: true,
         }
     }
 }

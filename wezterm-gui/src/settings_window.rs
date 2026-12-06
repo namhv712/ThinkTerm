@@ -2441,6 +2441,8 @@ enum SettingsAction {
     CopyWebLink,
     /// Listen on every address (a phone can reach it) or loopback only.
     ToggleWebReachable,
+    /// Enable or disable HTTPS (TLS) on the web listener.
+    ToggleWebHttps,
     ToggleWebRelay,
     /// Custom TCP port input for the web listener.
     WebPortInput,
@@ -8244,6 +8246,16 @@ impl SettingsWindow {
                     crate::web_settings::restart(window.clone(), self.web_bind_address());
                 }
             }
+            SettingsAction::ToggleWebHttps => {
+                self.ui.open_dropdown = None;
+                self.native_settings.web.https = !self.native_settings.web.https;
+                self.save_web_settings();
+                let state = crate::web_settings::state();
+                let on = state.status.as_ref().is_some_and(|status| !status.listening.is_empty());
+                if on {
+                    crate::web_settings::restart(window.clone(), self.web_bind_address());
+                }
+            }
             SettingsAction::ToggleWebRelay => {
                 self.ui.open_dropdown = None;
                 self.native_settings.web.relay = !self.native_settings.web.relay;
@@ -13093,6 +13105,25 @@ impl SettingsWindow {
                     &crate::i18n::tr("settings-web-reachable-description"),
                     this.native_settings.web.reachable,
                     SettingsAction::ToggleWebReachable,
+                    rows.rule(),
+                )?);
+                let (tx, tw) = this.paint_row_tile(
+                    layers,
+                    row_x,
+                    rows.y,
+                    row_width,
+                    SvgIcon::Shield,
+                    TileColor::Teal,
+                )?;
+                rows.add(this.paint_toggle_setting_row(
+                    layers,
+                    tx,
+                    rows.y,
+                    tw,
+                    "Enable HTTPS",
+                    "Serve the web interface over HTTPS (self-signed cert when none is configured). Turn off for plain HTTP or a TLS reverse proxy.",
+                    this.native_settings.web.https,
+                    SettingsAction::ToggleWebHttps,
                     rows.rule(),
                 )?);
                 let (tx, tw) = this.paint_row_tile(

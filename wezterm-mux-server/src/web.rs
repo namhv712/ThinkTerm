@@ -256,8 +256,20 @@ pub fn spawn_web_listener(server: &WebServer) -> anyhow::Result<()> {
     // for the machine's names and addresses, kept across restarts. The
     // browser warns once; a name it cannot verify is still a secure
     // context once accepted.
+    // Desktop Settings → Web can also explicitly enable or disable HTTPS.
     let mut effective = server.clone();
-    if !server.is_loopback() && !server.uses_tls() && server.require_tls_off_loopback {
+    let desktop_https = wezterm_mux_server_impl::web_auth::desktop_https_setting();
+    let want_tls = match desktop_https {
+        Some(false) => {
+            effective.pem_cert = None;
+            effective.pem_private_key = None;
+            effective.pem_ca = None;
+            false
+        }
+        Some(true) => true,
+        None => !server.is_loopback() && server.require_tls_off_loopback,
+    };
+    if want_tls && !effective.uses_tls() {
         let tls = wezterm_mux_server_impl::web_tls::ensure(&config::local_addresses())
             .with_context(|| {
                 format!("web server {}: making its certificate", server.bind_address)

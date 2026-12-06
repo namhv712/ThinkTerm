@@ -369,6 +369,25 @@ fn desktop_password_hash_at(path: &Path) -> Option<String> {
         .filter(|h| !h.trim().is_empty())
 }
 
+/// Read the desktop Settings → Web `https` toggle (`Some(true/false)` when set
+/// in `native_settings.json`, or `None` when absent/unreadable).
+pub fn desktop_https_setting() -> Option<bool> {
+    #[derive(Default, Deserialize)]
+    struct Web {
+        #[serde(default)]
+        https: Option<bool>,
+    }
+    #[derive(Default, Deserialize)]
+    struct Settings {
+        #[serde(default)]
+        web: Web,
+    }
+    std::fs::read_to_string(config::native_settings_path())
+        .ok()
+        .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
+        .and_then(|s| s.web.https)
+}
+
 /// Resolve the active web password for `listener` (`bind_address`).
 /// Priority: `THINKTERM_WEB_PASSWORD` env > `config.web_servers[].password` >
 /// desktop Settings → Web (`native_settings.json`).
