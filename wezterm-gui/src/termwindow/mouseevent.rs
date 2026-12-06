@@ -9898,7 +9898,7 @@ impl super::TermWindow {
         let current_mode = self
             .active_frontend_access_state()
             .map(|state| state.mode)
-            .unwrap_or(mux::FrontendAccessMode::Handoff);
+            .unwrap_or(mux::FrontendAccessMode::TmuxLatest);
         let modes = [
             (
                 "A · Shared (tmux-like)",

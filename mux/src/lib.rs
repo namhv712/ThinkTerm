@@ -279,8 +279,8 @@ pub struct FrontendViewportState {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FrontendAccessMode {
-    TmuxLatest,
     #[default]
+    TmuxLatest,
     Handoff,
 }
 
@@ -401,7 +401,7 @@ impl Default for FrontendLeaseState {
     fn default() -> Self {
         Self {
             tabs: HashMap::new(),
-            access_mode: FrontendAccessMode::Handoff,
+            access_mode: FrontendAccessMode::TmuxLatest,
             handoff_owner: None,
             ownership_generation: 0,
             handoff_ever_owned: false,

@@ -97,7 +97,7 @@ const asking = new Map<string, { socket: WebSocket; cancel: () => void }>();
 
 function relaySocket(): WebSocket {
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-  return new WebSocket(`${scheme}://${location.host}/relay`, [RELAY, `tt-token.${boot?.token ?? ''}`]);
+  return new WebSocket(`${scheme}://${location.host}/relay`, [RELAY]);
 }
 
 /** The page booted with this server's client: open the machines it had

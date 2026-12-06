@@ -61,6 +61,11 @@ pub struct WebServer {
     /// turning both permissions off ends existing relays within two seconds.
     #[dynamic(default)]
     pub relay: bool,
+
+    /// Password required to sign in to the web interface. When unset here,
+    /// the server checks `THINKTERM_WEB_PASSWORD` and then the password hash
+    /// saved by desktop Settings → Web.
+    pub password: Option<String>,
 }
 
 fn default_web_bind_address() -> String {
@@ -79,6 +84,7 @@ impl Default for WebServer {
             allowed_origins: vec![],
             require_tls_off_loopback: true,
             relay: false,
+            password: None,
         }
     }
 }

@@ -2437,12 +2437,18 @@ enum SettingsAction {
     ToggleWebLinkTtlMenu,
     /// Seconds, or `None` for a link that lasts until it is revoked.
     SetWebLinkTtl(Option<u64>),
-    /// Mint a link and put it straight on the clipboard.
+    /// Copy the web interface URL to the clipboard.
     CopyWebLink,
     /// Listen on every address (a phone can reach it) or loopback only.
     ToggleWebReachable,
     ToggleWebRelay,
-    /// Mint a link and show it as a QR code, or hide the one shown.
+    /// Custom TCP port input for the web listener.
+    WebPortInput,
+    /// Password input for password-only web authentication.
+    WebPasswordInput,
+    /// Clear the saved web password hash.
+    ClearWebPassword,
+    /// Show the web URL as a QR code, or hide the one shown.
     ToggleWebQr,
     /// Index into the token rows cached at paint time.
     /// Carries `web_token_key(id)`, not the row's index: the press is
@@ -3212,6 +3218,10 @@ struct SettingsUiState {
     font_advanced_expanded: bool,
     remote_drop_input: TextInputState,
     remote_drop_input_dirty: bool,
+    web_port_input: TextInputState,
+    web_port_input_dirty: bool,
+    web_password_input: TextInputState,
+    web_password_input_dirty: bool,
     interaction: InteractionState<SettingsAction>,
     input_preedit: Option<String>,
     input_cursor_rect: Cell<Option<window::Rect>>,
@@ -3368,6 +3378,10 @@ impl SettingsUiState {
             font_advanced_expanded: false,
             remote_drop_input: TextInputState::new(),
             remote_drop_input_dirty: false,
+            web_port_input: TextInputState::new(),
+            web_port_input_dirty: false,
+            web_password_input: TextInputState::new(),
+            web_password_input_dirty: false,
             interaction: InteractionState::default(),
             input_preedit: None,
             input_cursor_rect: Cell::new(None),
@@ -5084,6 +5098,8 @@ impl SettingsWindow {
                         | SettingsAction::FontFamilyInput
                         | SettingsAction::FontPickerSearch
                         | SettingsAction::RemoteDropDestinationInput
+                        | SettingsAction::WebPortInput
+                        | SettingsAction::WebPasswordInput
                         | SettingsAction::TabIconProgramInput
                         | SettingsAction::TabIconNameInput
                         | SettingsAction::TabIconCircleInput
@@ -5534,6 +5550,8 @@ impl SettingsWindow {
                 self.ui.font_picker.as_ref().map(|picker| &picker.search)
             }
             SettingsAction::RemoteDropDestinationInput => Some(&self.ui.remote_drop_input),
+            SettingsAction::WebPortInput => Some(&self.ui.web_port_input),
+            SettingsAction::WebPasswordInput => Some(&self.ui.web_password_input),
             SettingsAction::TabIconProgramInput => Some(&self.ui.tab_icon_program_input),
             SettingsAction::TabIconNameInput => Some(&self.ui.tab_icon_name_input),
             SettingsAction::TabIconCircleInput => Some(&self.ui.tab_icon_circle_input),
@@ -5593,6 +5611,16 @@ impl SettingsWindow {
             SettingsAction::RemoteDropDestinationInput => {
                 f(&mut self.ui.remote_drop_input);
                 self.ui.remote_drop_input_dirty = true;
+                true
+            }
+            SettingsAction::WebPortInput => {
+                f(&mut self.ui.web_port_input);
+                self.ui.web_port_input_dirty = true;
+                true
+            }
+            SettingsAction::WebPasswordInput => {
+                f(&mut self.ui.web_password_input);
+                self.ui.web_password_input_dirty = true;
                 true
             }
             SettingsAction::TabIconProgramInput => {
@@ -5730,8 +5758,84 @@ impl SettingsWindow {
         if self.ui.interaction.focused == Some(SettingsAction::RemoteDropDestinationInput) {
             self.commit_remote_drop_destination_from_ui();
         }
+        if self.ui.interaction.focused == Some(SettingsAction::WebPortInput) {
+            self.commit_web_port_from_ui();
+        }
+        if self.ui.interaction.focused == Some(SettingsAction::WebPasswordInput) {
+            self.commit_web_password_from_ui();
+        }
         if let Some(focused) = self.ui.interaction.focused {
             self.commit_tab_icon_input(focused);
+        }
+    }
+
+    fn commit_web_port_from_ui(&mut self) {
+        if !self.ui.web_port_input_dirty {
+            return;
+        }
+        self.ui.web_port_input_dirty = false;
+        let raw = self.ui.web_port_input.text().trim().to_string();
+        let next_port = if raw.is_empty() {
+            None
+        } else {
+            match raw.parse::<u16>().ok().filter(|&p| p > 0) {
+                Some(port) => Some(port),
+                None => {
+                    // Revert invalid input to the saved port.
+                    self.ui.web_port_input.set_text_end(
+                        self.native_settings
+                            .web
+                            .port
+                            .map(|p| p.to_string())
+                            .unwrap_or_default(),
+                    );
+                    return;
+                }
+            }
+        };
+        if self.native_settings.web.port != next_port {
+            self.native_settings.web.port = next_port;
+            self.save_web_settings();
+            let state = crate::web_settings::state();
+            let on = state
+                .status
+                .as_ref()
+                .is_some_and(|status| !status.listening.is_empty());
+            if on {
+                if let Some(window) = self.window.clone() {
+                    crate::web_settings::restart(window, self.web_bind_address());
+                }
+            }
+        }
+        self.ui.web_port_input.set_text_end(
+            self.native_settings
+                .web
+                .port
+                .map(|p| p.to_string())
+                .unwrap_or_default(),
+        );
+    }
+
+    fn commit_web_password_from_ui(&mut self) {
+        if !self.ui.web_password_input_dirty {
+            return;
+        }
+        self.ui.web_password_input_dirty = false;
+        let raw = self.ui.web_password_input.text().to_string();
+        self.ui.web_password_input.clear();
+        if raw.is_empty() {
+            return;
+        }
+        match wezterm_mux_server_impl::web_auth::hash_web_password(&raw) {
+            Ok(hash) => {
+                self.native_settings.web.password_hash = Some(hash);
+                self.save_web_settings();
+                self.status = "Web password updated".to_string();
+            }
+            Err(err) => {
+                log::error!("failed to hash web password: {err:#}");
+                self.status = format!("Failed to update web password: {err:#}");
+            }
         }
     }
 
@@ -7079,9 +7183,10 @@ impl SettingsWindow {
     /// Where the listener binds: every address when the page is to be
     /// reachable from other devices, else the configured or default one.
     fn web_bind_address(&self) -> String {
-        crate::web_settings::bind_address(
+        crate::web_settings::bind_address_with_port(
             crate::web_settings::state().status.as_ref(),
             self.native_settings.web.reachable,
+            self.native_settings.web.port,
         )
     }
 
@@ -7093,6 +7198,20 @@ impl SettingsWindow {
         self.selected = section;
         self.ui.content_scroll.reset();
         self.ui.open_dropdown = None;
+        if section == SettingsSection::Web {
+            if !self.ui.web_port_input_dirty {
+                self.ui.web_port_input.set_text_end(
+                    self.native_settings
+                        .web
+                        .port
+                        .map(|p| p.to_string())
+                        .unwrap_or_default(),
+                );
+            }
+            if !self.ui.web_password_input_dirty {
+                self.ui.web_password_input.clear();
+            }
+        }
         // A code on screen carries a live token; it does not outlast the
         // section it was asked for in.
         crate::web_settings::hide_qr();
@@ -8130,6 +8249,14 @@ impl SettingsWindow {
                 self.native_settings.web.relay = !self.native_settings.web.relay;
                 self.save_web_settings();
             }
+            SettingsAction::ClearWebPassword => {
+                self.ui.open_dropdown = None;
+                self.native_settings.web.password_hash = None;
+                self.ui.web_password_input.clear();
+                self.ui.web_password_input_dirty = false;
+                self.save_web_settings();
+                self.status = "Web password cleared".to_string();
+            }
             SettingsAction::ToggleWebQr => {
                 self.ui.open_dropdown = None;
                 if crate::web_settings::state().qr.is_some() {
@@ -8383,7 +8510,9 @@ impl SettingsWindow {
                     self.after_tab_icon_change(result);
                 }
             }
-            SettingsAction::TabIconProgramInput
+            SettingsAction::WebPortInput
+            | SettingsAction::WebPasswordInput
+            | SettingsAction::TabIconProgramInput
             | SettingsAction::TabIconNameInput
             | SettingsAction::TabIconCircleInput
             | SettingsAction::TabIconGlyphColorInput
@@ -12985,15 +13114,86 @@ impl SettingsWindow {
                     SettingsAction::ToggleWebRelay,
                     rows.rule(),
                 )?);
+                let web_port_value = this.ui.web_port_input.text().to_string();
                 let (tx, tw) = this.paint_row_tile(
                     layers,
                     row_x,
                     rows.y,
                     row_width,
-                    SvgIcon::Timer,
+                    SvgIcon::Server,
+                    TileColor::Blue,
+                )?;
+                rows.add(this.paint_text_setting_row(
+                    layers,
+                    tx,
+                    rows.y,
+                    tw,
+                    "Web port",
+                    "TCP port for browser access (default 8088). Press Enter to apply.",
+                    &web_port_value,
+                    "8088",
+                    SettingsAction::WebPortInput,
+                    rows.rule(),
+                )?);
+                let masked_pw: String = this
+                    .ui
+                    .web_password_input
+                    .text()
+                    .chars()
+                    .map(|_| '•')
+                    .collect();
+                let pw_is_set = this.native_settings.web.password_hash.is_some();
+                let pw_desc = if pw_is_set {
+                    "Password is set. Type a new password and press Enter to change it."
+                } else {
+                    "Required to sign in to the web interface. Type a password and press Enter."
+                };
+                let pw_placeholder = if pw_is_set {
+                    "••••••••"
+                } else {
+                    "Set password"
+                };
+                let (tx, tw) = this.paint_row_tile(
+                    layers,
+                    row_x,
+                    rows.y,
+                    row_width,
+                    SvgIcon::Shield,
                     TileColor::Orange,
                 )?;
-                rows.add(this.paint_web_link_ttl_row(layers, tx, rows.y, tw, rows.rule())?);
+                rows.add(this.paint_text_setting_row(
+                    layers,
+                    tx,
+                    rows.y,
+                    tw,
+                    "Web password",
+                    pw_desc,
+                    &masked_pw,
+                    pw_placeholder,
+                    SettingsAction::WebPasswordInput,
+                    rows.rule(),
+                )?);
+                if pw_is_set {
+                    let (tx, tw) = this.paint_row_tile(
+                        layers,
+                        row_x,
+                        rows.y,
+                        row_width,
+                        SvgIcon::Shield,
+                        TileColor::Gray,
+                    )?;
+                    rows.add(this.paint_action_setting_row(
+                        layers,
+                        tx,
+                        rows.y,
+                        tw,
+                        "Clear web password",
+                        "Remove the saved password and sign out existing browser sessions.",
+                        "Clear",
+                        SettingsAction::ClearWebPassword,
+                        rows.rule(),
+                    )?);
+                }
                 let (tx, tw) = this.paint_row_tile(
                     layers,
                     row_x,
@@ -13008,7 +13208,7 @@ impl SettingsWindow {
                     rows.y,
                     tw,
                     &crate::i18n::tr("settings-web-link"),
-                    &crate::i18n::tr("settings-web-link-description"),
+                    "Copy the browser URL (sign in with your web password).",
                     &copy_label,
                     SettingsAction::CopyWebLink,
                     rows.rule(),

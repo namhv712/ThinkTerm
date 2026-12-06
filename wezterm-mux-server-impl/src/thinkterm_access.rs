@@ -79,11 +79,11 @@ fn load_state(path: &Path) -> StoreState {
         Err(err) => {
             log::error!(
                 "failed to load ThinkTerm access mode from {}: {err:#}; \
-                 starting in Handoff and refusing to overwrite the file",
+                 starting in Shared mode and refusing to overwrite the file",
                 path.display()
             );
             StoreState {
-                mode: FrontendAccessMode::Handoff,
+                mode: FrontendAccessMode::TmuxLatest,
                 load_error: Some(format!("{err:#}")),
             }
         }
@@ -92,7 +92,7 @@ fn load_state(path: &Path) -> StoreState {
 
 fn load_from_path(path: &Path) -> Result<FrontendAccessMode> {
     if !path.exists() {
-        return Ok(FrontendAccessMode::Handoff);
+        return Ok(FrontendAccessMode::TmuxLatest);
     }
     let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
     let stored: StoredAccess = serde_json::from_reader(std::io::BufReader::new(file))
@@ -136,7 +136,10 @@ pub fn initialize_mux(mux: &Mux) {
     if mux.frontend_access_mode_is_initialized() {
         return;
     }
-    mux.initialize_frontend_access_mode(STORE.lock().unwrap().mode);
+    // Always start in Shared (TmuxLatest) mode so all desktop and web sessions
+    // join together without exclusive takeover.
+    let _ = persist_mode(FrontendAccessMode::TmuxLatest);
+    mux.initialize_frontend_access_mode(FrontendAccessMode::TmuxLatest);
 }
 
 /// Persist before the caller commits the mux state. `StoreState` changes only
@@ -187,10 +190,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_file_defaults_to_handoff_and_round_trips_both_modes() {
+    fn missing_file_defaults_to_shared_and_round_trips_both_modes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("thinkterm_access.json");
-        assert_eq!(load_from_path(&path).unwrap(), FrontendAccessMode::Handoff);
+        assert_eq!(load_from_path(&path).unwrap(), FrontendAccessMode::TmuxLatest);
 
         save_to_path(&path, FrontendAccessMode::TmuxLatest).unwrap();
         assert_eq!(

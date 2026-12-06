@@ -22,6 +22,17 @@ pub static WEB_TOKENS: LazyLock<WebTokenStore> = LazyLock::new(WebTokenStore::de
 
 /// Bytes of entropy in a token; rendered URL-safe base64 without padding.
 const TOKEN_BYTES: usize = 32;
+/// Environment variable that overrides the web interface password.
+pub const WEB_PASSWORD_ENV: &str = "THINKTERM_WEB_PASSWORD";
+/// Cookie name for password-authenticated browser sessions.
+pub const SESSION_COOKIE_NAME: &str = "tt_session";
+/// Lifetime of a password-authenticated browser session (30 days).
+pub const PASSWORD_SESSION_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+/// PBKDF2-HMAC-SHA256 iteration count for stored web password hashes.
+const PBKDF2_ITERATIONS: u32 = 100_000;
+const PBKDF2_SALT_BYTES: usize = 16;
+const LOGIN_RATE_WINDOW_SECS: u64 = 60;
+const LOGIN_RATE_MAX_FAILURES: usize = 10;
 
 #[derive(Default)]
 pub struct WebTokenStore {
@@ -31,6 +42,8 @@ pub struct WebTokenStore {
 
 struct Inner {
     tokens: Vec<TokenRecord>,
+    password_sessions: Vec<PasswordSessionRecord>,
+    login_failures: Vec<u64>,
     live: Vec<LiveConnection>,
     persist: Option<PathBuf>,
     next_connection: u64,
@@ -51,6 +64,8 @@ impl Default for Inner {
     fn default() -> Self {
         Self {
             tokens: Vec::new(),
+            password_sessions: Vec::new(),
+            login_failures: Vec::new(),
             live: Vec::new(),
             persist: None,
             next_connection: 0,
@@ -61,6 +76,17 @@ impl Default for Inner {
             used_since_save: false,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct PasswordSessionRecord {
+    id: String,
+    digest: String,
+    password_tag: String,
+    created_at: u64,
+    expires_at: u64,
+    last_used_at: Option<u64>,
+    last_device: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -212,6 +238,171 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&digest);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let out = outer.finalize();
+    let mut res = [0u8; 32];
+    res.copy_from_slice(&out);
+    res
+}
+
+fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut salt_block = Vec::with_capacity(salt.len() + 4);
+    salt_block.extend_from_slice(salt);
+    salt_block.extend_from_slice(&1u32.to_be_bytes());
+
+    let mut u = hmac_sha256(password, &salt_block);
+    let mut dk = u;
+    for _ in 1..iterations {
+        u = hmac_sha256(password, &u);
+        for (dst, src) in dk.iter_mut().zip(u.iter()) {
+            *dst ^= *src;
+        }
+    }
+    dk
+}
+
+/// Hash a web password with a random salt using PBKDF2-HMAC-SHA256.
+pub fn hash_web_password(password: &str) -> anyhow::Result<String> {
+    let mut salt = [0u8; PBKDF2_SALT_BYTES];
+    getrandom::fill(&mut salt).map_err(|e| anyhow::anyhow!("no entropy: {e}"))?;
+    let dk = pbkdf2_hmac_sha256(password.as_bytes(), &salt, PBKDF2_ITERATIONS);
+    Ok(format!(
+        "pbkdf2-sha256${PBKDF2_ITERATIONS}${}${}",
+        hex::encode(salt),
+        hex::encode(dk)
+    ))
+}
+
+/// Verify a plaintext password against a hash produced by `hash_web_password`.
+pub fn verify_web_password_hash(password: &str, stored: &str) -> bool {
+    let mut parts = stored.split('$');
+    let Some("pbkdf2-sha256") = parts.next() else {
+        return false;
+    };
+    let Some(iters) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    if iters == 0 || iters > 2_000_000 {
+        return false;
+    }
+    let Some(salt_hex) = parts.next() else {
+        return false;
+    };
+    let Some(dk_hex) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    let Ok(salt) = hex::decode(salt_hex) else {
+        return false;
+    };
+    let dk = pbkdf2_hmac_sha256(password.as_bytes(), &salt, iters);
+    constant_time_eq(&hex::encode(dk), dk_hex)
+}
+
+#[derive(Debug, Clone)]
+enum PasswordSource {
+    Plain(String),
+    Hash(String),
+}
+
+/// The active password protecting the web interface, resolved live from env,
+/// `config.web_servers`, or desktop Settings → Web (`native_settings.json`).
+#[derive(Debug, Clone)]
+pub struct ConfiguredPassword {
+    tag: String,
+    source: PasswordSource,
+}
+
+impl ConfiguredPassword {
+    pub fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    pub fn verify(&self, presented: &str) -> bool {
+        match &self.source {
+            PasswordSource::Plain(expected) => {
+                constant_time_eq(&digest_hex(presented), &digest_hex(expected))
+            }
+            PasswordSource::Hash(stored) => verify_web_password_hash(presented, stored),
+        }
+    }
+}
+
+fn desktop_password_hash_at(path: &Path) -> Option<String> {
+    #[derive(Default, Deserialize)]
+    struct Web {
+        #[serde(default)]
+        password_hash: Option<String>,
+    }
+    #[derive(Default, Deserialize)]
+    struct Settings {
+        #[serde(default)]
+        web: Web,
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
+        .and_then(|s| s.web.password_hash)
+        .filter(|h| !h.trim().is_empty())
+}
+
+/// Resolve the active web password for `listener` (`bind_address`).
+/// Priority: `THINKTERM_WEB_PASSWORD` env > `config.web_servers[].password` >
+/// desktop Settings → Web (`native_settings.json`).
+pub fn configured_password_for(listener: &str) -> Option<ConfiguredPassword> {
+    if let Ok(pw) = std::env::var(WEB_PASSWORD_ENV) {
+        if !pw.is_empty() {
+            return Some(ConfiguredPassword {
+                tag: digest_hex(&format!("env:{pw}")),
+                source: PasswordSource::Plain(pw),
+            });
+        }
+    }
+    let cfg = config::configuration();
+    if let Some(pw) = cfg
+        .web_servers
+        .iter()
+        .find(|s| s.bind_address == listener)
+        .and_then(|s| s.password.as_deref())
+        .filter(|pw| !pw.is_empty())
+    {
+        return Some(ConfiguredPassword {
+            tag: digest_hex(&format!("cfg:{pw}")),
+            source: PasswordSource::Plain(pw.to_string()),
+        });
+    }
+    if let Some(hash) = desktop_password_hash_at(&config::native_settings_path()) {
+        return Some(ConfiguredPassword {
+            tag: digest_hex(&format!("hash:{hash}")),
+            source: PasswordSource::Hash(hash),
+        });
+    }
+    None
+}
+
 impl WebTokenStore {
     /// Say where tokens persist, and load what is there. Memory only when
     /// `persist` is None, in which case a restart forgets every token.
@@ -354,6 +545,157 @@ impl WebTokenStore {
         })
     }
 
+    /// True if another password login attempt is allowed within the rate limit window.
+    pub fn check_login_rate_limit(&self) -> bool {
+        let now = now_secs();
+        let mut inner = self.lock();
+        inner
+            .login_failures
+            .retain(|&ts| now.saturating_sub(ts) < LOGIN_RATE_WINDOW_SECS);
+        inner.login_failures.len() < LOGIN_RATE_MAX_FAILURES
+    }
+
+    /// Record a failed password login attempt.
+    pub fn record_failed_login(&self) {
+        let now = now_secs();
+        let mut inner = self.lock();
+        inner
+            .login_failures
+            .retain(|&ts| now.saturating_sub(ts) < LOGIN_RATE_WINDOW_SECS);
+        inner.login_failures.push(now);
+    }
+
+    /// Clear recent login failures after a successful password sign-in.
+    pub fn clear_login_failures(&self) {
+        self.lock().login_failures.clear();
+    }
+
+    /// Mint an in-memory session cookie after verifying the web password.
+    pub fn create_password_session(
+        &self,
+        password_tag: String,
+        device: Option<String>,
+    ) -> anyhow::Result<String> {
+        let mut raw = [0u8; TOKEN_BYTES];
+        getrandom::fill(&mut raw).map_err(|e| anyhow::anyhow!("no entropy: {e}"))?;
+        let session = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+        let id = format!("pw-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let now = now_secs();
+        let record = PasswordSessionRecord {
+            id,
+            digest: digest_hex(&session),
+            password_tag,
+            created_at: now,
+            expires_at: now.saturating_add(PASSWORD_SESSION_TTL_SECS),
+            last_used_at: Some(now),
+            last_device: device,
+        };
+        let mut inner = self.lock();
+        Self::expire(&mut inner, now);
+        inner.password_sessions.push(record);
+        Ok(session)
+    }
+
+    /// Non-connecting check for `GET /api/auth/status`.
+    pub fn is_password_session_valid(&self, presented: &str, current_password_tag: &str) -> bool {
+        let digest = digest_hex(presented);
+        let now = now_secs();
+        let mut inner = self.lock();
+        if !inner.admitting {
+            return false;
+        }
+        Self::expire(&mut inner, now);
+        let mut found = false;
+        for record in &inner.password_sessions {
+            if constant_time_eq(&record.digest, &digest)
+                && constant_time_eq(&record.password_tag, current_password_tag)
+            {
+                found = true;
+            }
+        }
+        found
+    }
+
+    /// Admit a WebSocket connection using a password session cookie.
+    pub fn verify_password_session(
+        &self,
+        presented: &str,
+        current_password_tag: &str,
+        device: Option<String>,
+    ) -> Option<Admission> {
+        let digest = digest_hex(presented);
+        let now = now_secs();
+        let mut inner = self.lock();
+        if !inner.admitting {
+            return None;
+        }
+        if Self::expire(&mut inner, now) {
+            if let Err(err) = Self::save(&inner) {
+                log::warn!("web token store not saved: {err:#}");
+            }
+        }
+        let mut found: Option<usize> = None;
+        for (idx, record) in inner.password_sessions.iter().enumerate() {
+            if constant_time_eq(&record.digest, &digest)
+                && constant_time_eq(&record.password_tag, current_password_tag)
+            {
+                found = Some(idx);
+            }
+        }
+        let idx = found?;
+        inner.password_sessions[idx].last_used_at = Some(now);
+        if device.is_some() {
+            inner.password_sessions[idx].last_device = device;
+        }
+        let token_id = inner.password_sessions[idx].id.clone();
+        let label = inner.password_sessions[idx]
+            .last_device
+            .clone()
+            .or_else(|| Some("Password session".to_string()));
+        let (kill, revoked) = smol::channel::bounded(1);
+        inner.next_connection += 1;
+        let connection = inner.next_connection;
+        inner.live.push(LiveConnection {
+            connection,
+            token_id: token_id.clone(),
+            kill,
+            beside: false,
+        });
+        Some(Admission {
+            token_id,
+            label,
+            revoked,
+            connection,
+            store: Arc::clone(&self.inner),
+        })
+    }
+
+    /// Revoke a password session cookie and drop any live connections using it.
+    pub fn revoke_password_session(&self, presented: &str) -> bool {
+        let digest = digest_hex(presented);
+        let mut inner = self.lock();
+        let mut removed_ids = Vec::new();
+        inner.password_sessions.retain(|record| {
+            if constant_time_eq(&record.digest, &digest) {
+                removed_ids.push(record.id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if removed_ids.is_empty() {
+            return false;
+        }
+        for live in inner
+            .live
+            .iter()
+            .filter(|live| removed_ids.contains(&live.token_id))
+        {
+            let _ = live.kill.try_send(());
+        }
+        true
+    }
+
     /// Drop expired tokens and cut their connections. The listener runs
     /// this on a timer: a token's lifetime ends when it says, not when
     /// someone next happens to mint or list.
@@ -387,7 +729,7 @@ impl WebTokenStore {
                 log::warn!("web token store not saved: {err:#}");
             }
         }
-        inner
+        let mut out: Vec<WebTokenInfo> = inner
             .tokens
             .iter()
             .map(|record| WebTokenInfo {
@@ -403,26 +745,45 @@ impl WebTokenStore {
                     .filter(|live| live.token_id == record.id && !live.beside)
                     .count() as u32,
             })
-            .collect()
+            .collect();
+        for session in &inner.password_sessions {
+            out.push(WebTokenInfo {
+                id: session.id.clone(),
+                label: Some("Password session".to_string()),
+                created_at: session.created_at,
+                expires_at: Some(session.expires_at),
+                last_used_at: session.last_used_at,
+                last_device: session.last_device.clone(),
+                live_connections: inner
+                    .live
+                    .iter()
+                    .filter(|live| live.token_id == session.id && !live.beside)
+                    .count() as u32,
+            });
+        }
+        out
     }
 
-    /// Revoke one token, or all of them. Returns how many were revoked;
-    /// their live connections are told to drop.
+    /// Revoke one token or password session, or all of them. Returns how many
+    /// were revoked; their live connections are told to drop.
     pub fn revoke(&self, id: Option<&str>) -> u32 {
         let mut inner = self.lock();
-        let before = inner.tokens.len();
+        let before = inner.tokens.len() + inner.password_sessions.len();
         let gone: Vec<String> = match id {
             Some(id) => {
                 inner.tokens.retain(|record| record.id != id);
+                inner.password_sessions.retain(|record| record.id != id);
                 vec![id.to_string()]
             }
             None => {
-                let ids = inner.tokens.iter().map(|r| r.id.clone()).collect();
+                let mut ids: Vec<String> = inner.tokens.iter().map(|r| r.id.clone()).collect();
+                ids.extend(inner.password_sessions.iter().map(|r| r.id.clone()));
                 inner.tokens.clear();
+                inner.password_sessions.clear();
                 ids
             }
         };
-        let revoked = (before - inner.tokens.len()) as u32;
+        let revoked = (before - (inner.tokens.len() + inner.password_sessions.len())) as u32;
         for live in inner.live.iter().filter(|live| gone.contains(&live.token_id)) {
             let _ = live.kill.try_send(());
         }
@@ -460,23 +821,35 @@ impl WebTokenStore {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Drop tokens past their expiry and cut their connections. True when
-    /// something was dropped, so the caller knows to save.
+    /// Drop tokens and password sessions past their expiry and cut their
+    /// connections. True when a persistent token was dropped, so the caller
+    /// knows to save.
     fn expire(inner: &mut Inner, now: u64) -> bool {
-        let expired: Vec<String> = inner
+        let expired_tokens: Vec<String> = inner
             .tokens
             .iter()
             .filter(|r| r.expires_at.is_some_and(|t| t <= now))
             .map(|r| r.id.clone())
             .collect();
-        if expired.is_empty() {
+        let expired_sessions: Vec<String> = inner
+            .password_sessions
+            .iter()
+            .filter(|r| r.expires_at <= now)
+            .map(|r| r.id.clone())
+            .collect();
+        if expired_tokens.is_empty() && expired_sessions.is_empty() {
             return false;
         }
-        inner.tokens.retain(|r| !expired.contains(&r.id));
-        for live in inner.live.iter().filter(|l| expired.contains(&l.token_id)) {
+        inner.tokens.retain(|r| !expired_tokens.contains(&r.id));
+        inner
+            .password_sessions
+            .retain(|r| !expired_sessions.contains(&r.id));
+        for live in inner.live.iter().filter(|l| {
+            expired_tokens.contains(&l.token_id) || expired_sessions.contains(&l.token_id)
+        }) {
             let _ = live.kill.try_send(());
         }
-        true
+        !expired_tokens.is_empty()
     }
 
     fn save(inner: &Inner) -> anyhow::Result<()> {

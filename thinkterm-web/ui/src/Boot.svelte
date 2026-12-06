@@ -6,10 +6,18 @@
   // fails stays, the step it failed on crossed, why under it and a way to
   // try again. Not drawn for the probes (`?check=`), which read their one
   // line from #status.
-  import { views } from './client.svelte';
+  import { submitAuthPassword, views } from './client.svelte';
   import { fade, fly } from 'svelte/transition';
   import { cubicInOut, cubicOut } from 'svelte/easing';
   import appIcon from '../../../assets/icon/ThinkTerm_simple_128.png';
+
+  let password = $state('');
+
+  function onLoginSubmit(ev: SubmitEvent) {
+    ev.preventDefault();
+    if (!password || views.authBusy) return;
+    void submitAuthPassword(password);
+  }
 
   /** Leaving: a fade with the slightest lift towards the viewer. It waits
       a moment first: the client draws its first frame as it attaches, and
@@ -45,24 +53,52 @@
     <div class="dots wave"></div>
     <div class="mid">
       <div class="orb">
-        {#if !views.bootFailed}<div class="ring" aria-hidden="true"></div>{/if}
+        {#if !views.bootFailed && !views.authRequired}<div class="ring" aria-hidden="true"></div>{/if}
         <img class="mark" src={appIcon} alt="" width="64" height="64" draggable="false" />
       </div>
       <div class="name">ThinkTerm</div>
-      <div class="log">
-        {#each STEPS.slice(0, Math.min(stage + 1, STEPS.length)) as step, i (step)}
-          <div class="ln" class:done={i < stage} class:bad={views.bootFailed && i === stage} in:fly={{ y: 6, duration: 280, easing: cubicOut }}>
-            <span class="st">
-              {#if i < stage}<span class="tick">✓</span>{:else if views.bootFailed}<span class="cross">✗</span>{:else}<span class="spin" aria-hidden="true"></span>{/if}
-            </span>
-            <span class="what">{step}</span>
-            <span class="t">{i < stage ? (took[i] ?? '') : ''}</span>
+      {#if views.authRequired}
+        {#if views.authPasswordConfigured}
+          <form class="auth" onsubmit={onLoginSubmit}>
+            <input
+              class="pw"
+              type="password"
+              bind:value={password}
+              placeholder="Password"
+              autocomplete="current-password"
+              disabled={views.authBusy}
+              autofocus
+            />
+            <button class="again submit" type="submit" disabled={views.authBusy || !password}>
+              {views.authBusy ? 'Signing in…' : 'Sign in'}
+            </button>
+          </form>
+          {#if views.authError}
+            <div class="why err" in:fade={{ duration: 150 }}>{views.authError}</div>
+          {/if}
+        {:else}
+          <div class="why">
+            No web password is configured yet. Set one in ThinkTerm Settings → Web,
+            <code>config.web_servers[].password</code>, or <code>THINKTERM_WEB_PASSWORD</code>.
           </div>
-        {/each}
-      </div>
-      {#if views.bootFailed}
-        <div class="why" in:fade={{ duration: 200 }}>{views.boot}</div>
-        <button class="again" type="button" onclick={() => location.reload()}>Try again</button>
+          <button class="again" type="button" onclick={() => location.reload()}>Check again</button>
+        {/if}
+      {:else}
+        <div class="log">
+          {#each STEPS.slice(0, Math.min(stage + 1, STEPS.length)) as step, i (step)}
+            <div class="ln" class:done={i < stage} class:bad={views.bootFailed && i === stage} in:fly={{ y: 6, duration: 280, easing: cubicOut }}>
+              <span class="st">
+                {#if i < stage}<span class="tick">✓</span>{:else if views.bootFailed}<span class="cross">✗</span>{:else}<span class="spin" aria-hidden="true"></span>{/if}
+              </span>
+              <span class="what">{step}</span>
+              <span class="t">{i < stage ? (took[i] ?? '') : ''}</span>
+            </div>
+          {/each}
+        </div>
+        {#if views.bootFailed}
+          <div class="why" in:fade={{ duration: 200 }}>{views.boot}</div>
+          <button class="again" type="button" onclick={() => location.reload()}>Try again</button>
+        {/if}
       {/if}
     </div>
   </div>

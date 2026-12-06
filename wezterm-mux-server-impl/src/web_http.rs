@@ -9,7 +9,9 @@
 
 use crate::dispatch::process_stream;
 use crate::sessionhandler::{ConnectionPeer, WebPeer};
-use crate::web_auth::WEB_TOKENS;
+use crate::web_auth::{
+    configured_password_for, PASSWORD_SESSION_TTL_SECS, SESSION_COOKIE_NAME, WEB_TOKENS,
+};
 use crate::web_stream::{Prefixed, WebStream};
 use base64::Engine;
 use config::{default_port, is_loopback_host, split_authority, Origin};
@@ -36,6 +38,7 @@ pub const PLUGINS_SUBPROTOCOL: &str = "thinkterm.plugins.v1";
 pub const TOKEN_PROTOCOL_PREFIX: &str = "tt-token.";
 
 const MAX_HEAD: usize = 16 * 1024;
+const MAX_LOGIN_BODY: usize = 4 * 1024;
 /// The whole request head must arrive within this, not each byte of it.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// Each piece of a response must be taken within this. A peer that opens
@@ -250,6 +253,25 @@ impl Request {
             .iter()
             .any(|v| v.eq_ignore_ascii_case(token))
     }
+
+    pub fn cookie(&self, name: &str) -> Option<String> {
+        for (h, value) in &self.headers {
+            if h != "cookie" {
+                continue;
+            }
+            for pair in value.split(';') {
+                if let Some((k, v)) = pair.trim().split_once('=') {
+                    if k.trim() == name {
+                        let v = v.trim();
+                        if !v.is_empty() {
+                            return Some(v.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 /// Parse a request head. `Ok(None)` means more bytes are needed;
@@ -290,8 +312,14 @@ pub fn parse_head(bytes: &[u8]) -> Result<Option<(Request, usize)>, String> {
 pub enum Route {
     /// Serve this file from the bundle.
     Static(PathBuf),
-    /// A WebSocket upgrade carrying a token; verified by the caller.
-    Upgrade { key: String, token: String, wanted: Wanted },
+    /// Report whether a web password is configured and whether this browser has an active session.
+    AuthStatus,
+    /// Authenticate with the configured web password and issue an HttpOnly session cookie.
+    AuthLogin,
+    /// End the current browser password session and clear its cookie.
+    AuthLogout,
+    /// A WebSocket upgrade authenticated via the password session cookie.
+    Upgrade { key: String, session: String, wanted: Wanted },
     Reject { status: u16, reason: &'static str },
 }
 
@@ -329,6 +357,30 @@ pub fn route(site: &WebSite, req: &Request) -> Route {
         Some(_) => return reject(403, "Host not served here"),
         None => return reject(400, "Host header required"),
     }
+
+    let path = req.path.split(['?', '#']).next().unwrap_or("");
+    if path == "/api/auth/status" {
+        if req.method != "GET" {
+            return reject(405, "Method not allowed");
+        }
+        return Route::AuthStatus;
+    }
+    if path == "/api/auth/login" || path == "/api/auth/logout" {
+        if req.method != "POST" {
+            return reject(405, "Method not allowed");
+        }
+        match req.header("origin") {
+            Some(origin) if site.origin_allowed(origin, req.header("host")) => {}
+            Some(_) => return reject(403, "Origin not allowed"),
+            None => return reject(403, "Origin required"),
+        }
+        return if path == "/api/auth/login" {
+            Route::AuthLogin
+        } else {
+            Route::AuthLogout
+        };
+    }
+
     if req.method != "GET" {
         return reject(405, "Method not allowed");
     }
@@ -369,16 +421,13 @@ pub fn route(site: &WebSite, req: &Request) -> Route {
     else {
         return reject(400, "Unknown WebSocket subprotocol");
     };
-    let mut tokens = protocols
-        .iter()
-        .filter_map(|p| p.strip_prefix(TOKEN_PROTOCOL_PREFIX));
-    match (tokens.next(), tokens.next()) {
-        (Some(token), None) if !token.is_empty() => Route::Upgrade {
+    match req.cookie(SESSION_COOKIE_NAME) {
+        Some(session) => Route::Upgrade {
             key: key.to_string(),
-            token: token.to_string(),
+            session,
             wanted,
         },
-        _ => reject(401, "Web token required"),
+        None => reject(401, "Password authentication required"),
     }
 }
 
@@ -792,16 +841,262 @@ where
             )
             .await
         }
-        Route::Upgrade { key, token, wanted } => {
+        Route::AuthStatus => {
+            let listener = site.describe.clone();
+            let configured = smol::unblock(move || configured_password_for(&listener)).await;
+            let password_configured = configured.is_some();
+            let authenticated = match (configured.as_ref(), request.cookie(SESSION_COOKIE_NAME)) {
+                (Some(cfg), Some(session)) => {
+                    WEB_TOKENS.is_password_session_valid(&session, cfg.tag())
+                }
+                _ => false,
+            };
+            let body = serde_json::json!({
+                "authenticated": authenticated,
+                "password_configured": password_configured,
+            })
+            .to_string();
+            respond(
+                &mut stream,
+                200,
+                "OK",
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Cache-Control", "no-store"),
+                ],
+                body.as_bytes(),
+            )
+            .await;
+        }
+        Route::AuthLogin => {
+            let content_len = match request
+                .header("content-length")
+                .and_then(|v| v.parse::<usize>().ok())
+            {
+                Some(len) if len <= MAX_LOGIN_BODY => len,
+                Some(_) => {
+                    respond(
+                        &mut stream,
+                        413,
+                        "Payload Too Large",
+                        &[
+                            ("Content-Type", "application/json"),
+                            ("Cache-Control", "no-store"),
+                        ],
+                        br#"{"error":"Request body too large"}"#,
+                    )
+                    .await;
+                    return;
+                }
+                None => {
+                    respond(
+                        &mut stream,
+                        411,
+                        "Length Required",
+                        &[
+                            ("Content-Type", "application/json"),
+                            ("Cache-Control", "no-store"),
+                        ],
+                        br#"{"error":"Content-Length required"}"#,
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let mut body = head[head_len..].to_vec();
+            let mut deadline = smol::Timer::after(HEAD_TIMEOUT);
+            while body.len() < content_len {
+                let remaining = content_len - body.len();
+                let mut chunk = vec![0u8; remaining.min(1024)];
+                let read = smol::future::or(
+                    async { Some(stream.read(&mut chunk).await) },
+                    async {
+                        (&mut deadline).await;
+                        None
+                    },
+                )
+                .await;
+                match read {
+                    None => {
+                        respond(&mut stream, 408, "Request Timeout", &[], b"").await;
+                        return;
+                    }
+                    Some(Ok(0)) | Some(Err(_)) => return,
+                    Some(Ok(n)) => body.extend_from_slice(&chunk[..n]),
+                }
+            }
+            body.truncate(content_len);
+
+            #[derive(serde::Deserialize)]
+            struct LoginPayload {
+                password: String,
+            }
+            let Ok(payload) = serde_json::from_slice::<LoginPayload>(&body) else {
+                respond(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &[
+                        ("Content-Type", "application/json"),
+                        ("Cache-Control", "no-store"),
+                    ],
+                    br#"{"error":"Invalid login request"}"#,
+                )
+                .await;
+                return;
+            };
+
+            if !WEB_TOKENS.check_login_rate_limit() {
+                respond(
+                    &mut stream,
+                    429,
+                    "Too Many Requests",
+                    &[
+                        ("Content-Type", "application/json"),
+                        ("Cache-Control", "no-store"),
+                    ],
+                    br#"{"error":"Too many failed attempts; try again in a minute"}"#,
+                )
+                .await;
+                return;
+            }
+
+            let listener = site.describe.clone();
+            let presented = payload.password;
+            let verified = smol::unblock(move || {
+                let Some(cfg) = configured_password_for(&listener) else {
+                    return Ok(None);
+                };
+                if cfg.verify(&presented) {
+                    Ok(Some(cfg.tag().to_string()))
+                } else {
+                    Err(())
+                }
+            })
+            .await;
+
+            match verified {
+                Ok(None) => {
+                    respond(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        &[
+                            ("Content-Type", "application/json"),
+                            ("Cache-Control", "no-store"),
+                        ],
+                        br#"{"error":"No web password is configured"}"#,
+                    )
+                    .await;
+                }
+                Err(()) => {
+                    WEB_TOKENS.record_failed_login();
+                    log::warn!(
+                        "web password login from origin {:?} refused: incorrect password",
+                        request.header("origin")
+                    );
+                    respond(
+                        &mut stream,
+                        401,
+                        "Unauthorized",
+                        &[
+                            ("Content-Type", "application/json"),
+                            ("Cache-Control", "no-store"),
+                        ],
+                        br#"{"error":"Incorrect password"}"#,
+                    )
+                    .await;
+                }
+                Ok(Some(password_tag)) => {
+                    WEB_TOKENS.clear_login_failures();
+                    let device = request
+                        .header("user-agent")
+                        .and_then(crate::web_auth::describe_user_agent);
+                    match WEB_TOKENS.create_password_session(password_tag, device) {
+                        Ok(session) => {
+                            let secure = if site.scheme == "https" {
+                                "; Secure"
+                            } else {
+                                ""
+                            };
+                            let cookie = format!(
+                                "{SESSION_COOKIE_NAME}={session}; Path=/; Max-Age={PASSWORD_SESSION_TTL_SECS}; HttpOnly; SameSite=Strict{secure}"
+                            );
+                            respond(
+                                &mut stream,
+                                200,
+                                "OK",
+                                &[
+                                    ("Content-Type", "application/json"),
+                                    ("Cache-Control", "no-store"),
+                                    ("Set-Cookie", &cookie),
+                                ],
+                                br#"{"ok":true}"#,
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            log::error!("failed to create web password session: {err:#}");
+                            respond(
+                                &mut stream,
+                                500,
+                                "Internal Server Error",
+                                &[
+                                    ("Content-Type", "application/json"),
+                                    ("Cache-Control", "no-store"),
+                                ],
+                                br#"{"error":"Failed to create session"}"#,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        }
+        Route::AuthLogout => {
+            if let Some(session) = request.cookie(SESSION_COOKIE_NAME) {
+                WEB_TOKENS.revoke_password_session(&session);
+            }
+            let secure = if site.scheme == "https" {
+                "; Secure"
+            } else {
+                ""
+            };
+            let cookie = format!(
+                "{SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict{secure}"
+            );
+            respond(
+                &mut stream,
+                200,
+                "OK",
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Cache-Control", "no-store"),
+                    ("Set-Cookie", &cookie),
+                ],
+                br#"{"ok":true}"#,
+            )
+            .await;
+        }
+        Route::Upgrade {
+            key,
+            session,
+            wanted,
+        } => {
             // Taken here and nowhere else: the header belongs to the
             // connection being admitted, and there is no second chance to
             // read it once the socket becomes a mux stream.
             let device = request
                 .header("user-agent")
                 .and_then(crate::web_auth::describe_user_agent);
-            let Some(admission) = WEB_TOKENS.verify(&token, device) else {
+            let listener = site.describe.clone();
+            let configured = smol::unblock(move || configured_password_for(&listener)).await;
+            let admission = configured.and_then(|cfg| {
+                WEB_TOKENS.verify_password_session(&session, cfg.tag(), device)
+            });
+            let Some(admission) = admission else {
                 log::warn!(
-                    "web socket from origin {:?} refused: unknown or expired token",
+                    "web socket from origin {:?} refused: unknown or expired password session",
                     request.header("origin")
                 );
                 respond(
@@ -809,7 +1104,7 @@ where
                     401,
                     "Unauthorized",
                     &[("Content-Type", "text/plain; charset=utf-8")],
-                    b"Web token unknown or expired",
+                    b"Password session unknown or expired",
                 )
                 .await;
                 return;
@@ -912,6 +1207,7 @@ mod tests {
             ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
             ("Origin", origin),
             ("Sec-WebSocket-Protocol", protocols),
+            ("Cookie", "tt_session=abc"),
         ]
     }
 
@@ -1048,56 +1344,57 @@ mod tests {
     }
 
     #[test]
-    fn an_upgrade_needs_our_origin_our_subprotocol_and_one_token() {
+    fn an_upgrade_needs_our_origin_our_subprotocol_and_a_password_session() {
         let site = site();
         let good = request(
             "GET",
             "/ws",
-            &upgrade_headers("http://localhost:8088", "thinkterm.v1, tt-token.abc"),
+            &upgrade_headers("http://localhost:8088", "thinkterm.v1"),
         );
         assert_eq!(
             route(&site, &good),
             Route::Upgrade {
                 key: "dGhlIHNhbXBsZSBub25jZQ==".into(),
-                token: "abc".into(),
+                session: "abc".into(),
                 wanted: Wanted::Mux,
             }
         );
         let relay = request(
             "GET",
             "/ws",
-            &upgrade_headers("http://localhost:8088", "thinkterm.relay.v1, tt-token.abc"),
+            &upgrade_headers("http://localhost:8088", "thinkterm.relay.v1"),
         );
         assert!(matches!(route(&site, &relay), Route::Upgrade { wanted: Wanted::Relay, .. }));
         let plugins = request(
             "GET",
             "/ws",
-            &upgrade_headers("http://localhost:8088", "thinkterm.plugins.v1, tt-token.abc"),
+            &upgrade_headers("http://localhost:8088", "thinkterm.plugins.v1"),
         );
         assert!(matches!(route(&site, &plugins), Route::Upgrade { wanted: Wanted::Plugins, .. }));
         let unknown = request(
             "GET",
             "/ws",
-            &upgrade_headers("http://localhost:8088", "thinkterm.v9, tt-token.abc"),
+            &upgrade_headers("http://localhost:8088", "thinkterm.v9"),
         );
         assert!(matches!(route(&site, &unknown), Route::Reject { status: 400, .. }));
         let foreign = request(
             "GET",
             "/ws",
-            &upgrade_headers("https://evil.example", "thinkterm.v1, tt-token.abc"),
+            &upgrade_headers("https://evil.example", "thinkterm.v1"),
         );
         assert_eq!(route(&site, &foreign), reject(403, "Origin not allowed"));
-        let no_token = request("GET", "/ws", &upgrade_headers("http://localhost:8088", "thinkterm.v1"));
-        assert_eq!(route(&site, &no_token), reject(401, "Web token required"));
-        let two_tokens = request(
-            "GET",
-            "/ws",
-            &upgrade_headers("http://localhost:8088", "thinkterm.v1, tt-token.a, tt-token.b"),
+        // Token-only without a password session cookie is refused.
+        let mut no_cookie_headers =
+            upgrade_headers("http://localhost:8088", "thinkterm.v1, tt-token.abc");
+        no_cookie_headers.retain(|(n, _)| *n != "Cookie");
+        let token_only = request("GET", "/ws", &no_cookie_headers);
+        assert_eq!(
+            route(&site, &token_only),
+            reject(401, "Password authentication required")
         );
-        assert_eq!(route(&site, &two_tokens), reject(401, "Web token required"));
         let other_proto = request("GET", "/ws", &upgrade_headers("http://localhost:8088", "tt-token.abc"));
         assert_eq!(route(&site, &other_proto), reject(400, "Unknown WebSocket subprotocol"));
-        let mut headers = upgrade_headers("http://localhost:8088", "thinkterm.v1, tt-token.abc");
+        let mut headers = upgrade_headers("http://localhost:8088", "thinkterm.v1");
         headers.retain(|(n, _)| *n != "Origin");
         let no_origin = request("GET", "/ws", &headers);
         assert_eq!(route(&site, &no_origin), reject(403, "Origin required"));
@@ -1664,10 +1961,14 @@ mod end_to_end {
     }
 
     #[test]
-    fn a_good_token_reaches_dispatch_and_answers_the_version_handshake() {
+    fn a_good_password_session_reaches_dispatch_and_answers_the_version_handshake() {
         let mux = Arc::new(Mux::new(None));
         Mux::set_mux(&mux);
-        let minted = WEB_TOKENS.mint(Some("e2e".into()), None).unwrap();
+        std::env::set_var(crate::web_auth::WEB_PASSWORD_ENV, "test-pass-123");
+        let cfg = configured_password_for("127.0.0.1:8088").unwrap();
+        let session = WEB_TOKENS
+            .create_password_session(cfg.tag().to_string(), Some("Test".into()))
+            .unwrap();
         let site = Arc::new(WebSite::from_config(&config::WebServer::default(), None, "me".into()));
         let (server, mut client) = pair();
         crate::connections::spawn(serve(server, site));
@@ -1676,8 +1977,8 @@ mod end_to_end {
                 "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:8088\r\nOrigin: http://127.0.0.1:8088\r\n\
                  Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-                 Sec-WebSocket-Protocol: thinkterm.v1, tt-token.{}\r\n\r\n",
-                minted.token
+                 Sec-WebSocket-Protocol: thinkterm.v1\r\n\
+                 Cookie: {SESSION_COOKIE_NAME}={session}\r\n\r\n"
             );
             client.write_all(req.as_bytes()).await.unwrap();
             let response = read_response(&mut client).await;
@@ -1700,7 +2001,8 @@ mod end_to_end {
             assert_eq!(decoded.serial, 5);
             assert!(matches!(decoded.pdu, Pdu::GetCodecVersionResponse(_)));
         });
-        WEB_TOKENS.revoke(Some(&minted.id));
+        WEB_TOKENS.revoke_password_session(&session);
+        std::env::remove_var(crate::web_auth::WEB_PASSWORD_ENV);
     }
 
     #[test]

@@ -1218,7 +1218,14 @@ body[data-mobile] { background: var(--term-bg, var(--bg)); }
 #boot .cross { color: #ff6b6b; }
 #boot .t { font-size: 11px; opacity: .7; font-variant-numeric: tabular-nums; }
 #boot .why { margin-top: 22px; font-size: 13px; line-height: 1.55; opacity: .75; overflow-wrap: anywhere; }
-#boot .again { margin-top: 20px; height: 32px; padding: 0 18px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--boot-ink) 40%, transparent); background: transparent; color: inherit; font: 500 12px var(--ui); letter-spacing: 1px; }
+#boot .why.err { color: #ff6b6b; opacity: 1; margin-top: 12px; }
+#boot .why code { font: 400 12px ui-monospace, "SF Mono", Menlo, monospace; opacity: .95; }
+#boot .auth { margin-top: 20px; width: 248px; display: flex; flex-direction: column; gap: 10px; user-select: text; }
+#boot .auth .pw { height: 36px; padding: 0 12px; border-radius: 8px; border: 1px solid color-mix(in srgb, var(--boot-ink) 22%, transparent); background: color-mix(in srgb, var(--boot-ink) 7%, transparent); color: inherit; font: 400 13px var(--ui); outline: none; box-sizing: border-box; }
+#boot .auth .pw:focus { border-color: color-mix(in srgb, var(--boot-ink) 55%, transparent); }
+#boot .auth .submit { margin-top: 2px; cursor: pointer; }
+#boot .auth .submit:disabled { opacity: .45; cursor: default; }
+#boot .again { margin-top: 20px; height: 32px; padding: 0 18px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--boot-ink) 40%, transparent); background: transparent; color: inherit; font: 500 12px var(--ui); letter-spacing: 1px; cursor: pointer; }
 #boot .again:active { background: color-mix(in srgb, var(--boot-ink) 10%, transparent); }
 @media (prefers-reduced-motion: reduce) { #boot .dots, #boot .mid { animation: none; } #boot .ring { animation-duration: 2.4s; } }
 

@@ -2148,6 +2148,11 @@ pub(crate) struct NativeWebSettings {
     /// session server. Read by the server itself each time (web_relay.rs),
     /// so it takes effect without a restart.
     pub(crate) relay: bool,
+    /// PBKDF2-SHA256 hash of the password required to sign in to the web
+    /// interface. Read live by `web_auth.rs`, so changes take effect immediately.
+    pub(crate) password_hash: Option<String>,
+    /// Custom TCP port for the web listener (`None` uses the configured/default 8088).
+    pub(crate) port: Option<u16>,
 }
 
 impl Default for NativeWebSettings {
@@ -2156,6 +2161,8 @@ impl Default for NativeWebSettings {
             reachable: false,
             link_ttl_secs: Some(DEFAULT_WEB_LINK_TTL_SECS),
             relay: false,
+            password_hash: None,
+            port: None,
         }
     }
 }

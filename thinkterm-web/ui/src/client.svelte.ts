@@ -51,7 +51,23 @@ export const views = $state({
   bootStage: 0,
   /** The client is attached; the views below are its, not the boot's. */
   ready: false,
+  /** Password login gate before connecting. */
+  authRequired: false,
+  authPasswordConfigured: true,
+  authBusy: false,
+  authError: '',
 });
+
+let authSubmitter: ((password: string) => Promise<void>) | null = null;
+
+export function setAuthHandler(fn: ((password: string) => Promise<void>) | null) {
+  authSubmitter = fn;
+}
+
+export async function submitAuthPassword(password: string) {
+  if (!authSubmitter || views.authBusy) return;
+  await authSubmitter(password);
+}
 
 /** A label by catalogue id; the id itself until the client is attached. */
 export function s(id: string): string {

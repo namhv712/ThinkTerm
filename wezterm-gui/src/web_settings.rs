@@ -399,10 +399,27 @@ async fn move_listener(
 /// address the listener is up on comes first: one started by the CLI on
 /// another port is what the switch must keep.
 pub fn bind_address(status: Option<&WebServerStatus>, reachable: bool) -> String {
+    bind_address_with_port(status, reachable, None)
+}
+
+/// Same as `bind_address`, overriding the port when the user chose one in
+/// Settings → Web.
+pub fn bind_address_with_port(
+    status: Option<&WebServerStatus>,
+    reachable: bool,
+    custom_port: Option<u16>,
+) -> String {
     let configured = status
         .and_then(|status| status.listening.first().or(status.configured.first()).cloned())
         .unwrap_or_else(|| config::WebServer::default().bind_address);
-    let port = configured.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()).unwrap_or(8088);
+    let port = custom_port
+        .filter(|&p| p > 0)
+        .or_else(|| {
+            configured
+                .rsplit_once(':')
+                .and_then(|(_, p)| p.parse::<u16>().ok())
+        })
+        .unwrap_or(8088);
     let wildcard = configured.starts_with("0.0.0.0:") || configured.starts_with("[::]:");
     if reachable {
         format!("0.0.0.0:{port}")
@@ -410,8 +427,10 @@ pub fn bind_address(status: Option<&WebServerStatus>, reachable: bool) -> String
         // Off means off the network: a listener found on the wildcard
         // goes back to loopback on the same port.
         format!("127.0.0.1:{port}")
+    } else if let Some((host, _)) = configured.rsplit_once(':') {
+        format!("{host}:{port}")
     } else {
-        configured
+        format!("127.0.0.1:{port}")
     }
 }
 
@@ -442,14 +461,14 @@ fn follow_reachable_within(tries: u32) {
         with_state(|s| s.busy = false);
         return;
     };
-    let reachable = crate::native_settings::load_shared().web.reachable;
+    let web = crate::native_settings::load_shared().web.clone();
     promise::spawn::spawn_into_main_thread(async move {
         let outcome = async {
             let status = client
                 .get_web_server_status()
                 .await
                 .map_err(|err| format!("{err:#}"))?;
-            let address = bind_address(Some(&status), reachable);
+            let address = bind_address_with_port(Some(&status), web.reachable, web.port);
             if status.listening.is_empty() || status.listening.contains(&address) {
                 return Ok(None);
             }
@@ -479,9 +498,10 @@ fn follow_reachable_within(tries: u32) {
     .detach();
 }
 
-/// Mint a link and show it as a QR code, for a phone to scan. Prefers a
-/// URL another device can use; a loopback-only listener gets a remark.
-pub fn show_qr(window: Window, ttl_secs: Option<u64>) {
+/// Show the web page URL as a QR code, for a phone to scan (password login,
+/// no token fragment). Prefers a URL another device can use; a loopback-only
+/// listener gets a remark.
+pub fn show_qr(window: Window, _ttl_secs: Option<u64>) {
     if with_state(|s| std::mem::replace(&mut s.busy, true)) {
         return;
     }
@@ -490,16 +510,16 @@ pub fn show_qr(window: Window, ttl_secs: Option<u64>) {
         return;
     };
     promise::spawn::spawn_into_main_thread(async move {
-        match client.web_token_mint(codec::WebTokenMint { label: None, ttl_secs }).await {
-            Ok(minted) => {
-                let reachable = minted.urls.iter().find(|url| {
+        match client.get_web_server_status().await {
+            Ok(status) => {
+                let reachable = status.urls.iter().find(|url| {
                     url.split("://")
                         .nth(1)
                         .and_then(|rest| rest.split('/').next())
                         .and_then(config::split_authority)
                         .is_some_and(|(host, _)| !config::is_loopback_host(&host))
                 });
-                match reachable.or(minted.urls.first()) {
+                match reachable.or(status.urls.first()) {
                     Some(url) => {
                         let code = qrcode::QrCode::new(url.as_bytes());
                         match code {
@@ -513,6 +533,7 @@ pub fn show_qr(window: Window, ttl_secs: Option<u64>) {
                                     .is_none()
                                     .then(|| crate::i18n::tr("settings-web-qr-loopback"));
                                 with_state(|s| {
+                                    s.status = Some(status.clone());
                                     s.qr = Some(rows);
                                     let page = url.split('#').next().unwrap_or(url);
                                     s.qr_url = Some(page.to_string());
@@ -524,9 +545,6 @@ pub fn show_qr(window: Window, ttl_secs: Option<u64>) {
                         }
                     }
                     None => {
-                        let _ = client
-                            .web_token_revoke(codec::WebTokenRevoke { id: Some(minted.id.clone()) })
-                            .await;
                         finish(&window, Some(crate::i18n::tr("settings-web-no-listener")), Gate::Action);
                     }
                 }
@@ -544,14 +562,8 @@ pub fn hide_qr() {
     });
 }
 
-/// Mint a link and put it on the clipboard.
-///
-/// Straight to the clipboard rather than onto the screen: a token on screen
-/// is a token in every screenshot and screen share of this window.
-///
-/// `ttl_secs` is `None` for a link that lasts until it is revoked; the
-/// section's dropdown chooses it and the server takes it at face value.
-pub fn mint(window: Window, ttl_secs: Option<u64>) {
+/// Put the web interface URL on the clipboard (password login, no token needed).
+pub fn mint(window: Window, _ttl_secs: Option<u64>) {
     if with_state(|s| std::mem::replace(&mut s.busy, true)) {
         return;
     }
@@ -560,39 +572,19 @@ pub fn mint(window: Window, ttl_secs: Option<u64>) {
         return;
     };
     promise::spawn::spawn_into_main_thread(async move {
-        match client
-            .web_token_mint(codec::WebTokenMint {
-                // Deliberately unnamed. There is nothing true to call it
-                // yet -- the browser that will use it has not connected --
-                // and a constant like "Settings" made every row in the list
-                // identical. The row names itself from the device once one
-                // turns up.
-                label: None,
-                ttl_secs,
-            })
-            .await
-        {
-            Ok(minted) => match minted.urls.first() {
+        match client.get_web_server_status().await {
+            Ok(status) => match status.urls.first() {
                 Some(url) => {
                     window.set_clipboard(Clipboard::Clipboard, url.clone());
-                    with_state(|s| s.copied = true);
+                    with_state(|s| {
+                        s.status = Some(status.clone());
+                        s.copied = true;
+                    });
                     finish(&window, None, Gate::Action);
-                    // The flash clears itself. The settings window schedules
-                    // its other copy-button timers when the click happens,
-                    // but this flag is set when the *answer* lands -- often
-                    // after that timer has already fired, which left the
-                    // button reading "Copied" on every later visit.
                     clear_copied_soon(window.clone());
                     refresh(window);
                 }
                 None => {
-                    // No listener, so no URL. Leaving the token alive would
-                    // be a credential nobody can see and nobody revokes.
-                    let _ = client
-                        .web_token_revoke(codec::WebTokenRevoke {
-                            id: Some(minted.id.clone()),
-                        })
-                        .await;
                     finish(&window, Some(crate::i18n::tr("settings-web-no-listener")), Gate::Action);
                 }
             },

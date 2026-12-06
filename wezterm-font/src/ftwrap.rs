@@ -1185,6 +1185,23 @@ impl Library {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        {
+            // Enable FreeType stem darkening for linear-light (sRGB) compositing on macOS,
+            // matching CoreText's fuller, smoother glyph stems across both Retina and 1x displays.
+            let no_stem_darkening: FT_Bool = 0;
+            for driver in [b"autofitter\0".as_slice(), b"cff\0".as_slice()] {
+                unsafe {
+                    FT_Property_Set(
+                        lib.lib,
+                        driver.as_ptr() as *const FT_String,
+                        b"no-stem-darkening\0" as *const u8 as *const FT_String,
+                        &no_stem_darkening as *const FT_Bool as *const _,
+                    );
+                }
+            }
+        }
+
         // Due to patent concerns, the freetype library disables the LCD
         // filtering feature by default, and since we always build our
         // own copy of freetype, it is likewise disabled by default for

@@ -239,11 +239,13 @@ impl WsLink {
         Ok(socket)
     }
 
-    /// Open a socket and wait for the server to accept the token.
+    /// Open a socket and wait for the server to accept it.
     async fn open(url: &str, token: &str, protocol: &'static str) -> Result<Rc<Socket>> {
         let protocols = js_sys::Array::new();
         protocols.push(&JsValue::from_str(protocol));
-        protocols.push(&JsValue::from_str(&format!("{TOKEN_PROTOCOL_PREFIX}{token}")));
+        if !token.is_empty() {
+            protocols.push(&JsValue::from_str(&format!("{TOKEN_PROTOCOL_PREFIX}{token}")));
+        }
         let ws = WebSocket::new_with_str_sequence(url, &protocols)
             .map_err(|e| anyhow!("WebSocket::new: {e:?}"))?;
         let socket = Self::adopt(ws);

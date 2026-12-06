@@ -5046,6 +5046,28 @@ impl WindowView {
         }
     }
 
+    extern "C" fn did_change_backing_properties(this: &mut Object, _sel: Sel, _notification: id) {
+        log::trace!("did_change_backing_properties");
+        unsafe {
+            let ns_window: id = msg_send![this, window];
+            if !ns_window.is_null() {
+                let scale: CGFloat = NSWindow::backingScaleFactor(ns_window);
+                let layer: id = msg_send![this, layer];
+                if !layer.is_null() && scale > 0.0 {
+                    let () = msg_send![layer, setContentsScale: scale];
+                }
+            }
+        }
+        if let Some(view) = Self::get_this(this) {
+            if let Ok(mut inner) = view.inner.try_borrow_mut() {
+                inner.screen_changed = true;
+            }
+            view.invalidated.set(true);
+            let view_ptr: id = this as *mut Object;
+            Self::perform_in_common_modes(view_ptr, sel!(thinktermRearmNeedsDisplay));
+        }
+    }
+
     extern "C" fn will_start_live_resize(this: &mut Object, _sel: Sel, _notification: id) {
         if let Some(this) = Self::get_this(this) {
             let mut inner = this.inner.borrow_mut();
@@ -5071,6 +5093,19 @@ impl WindowView {
 
         let frame = unsafe { NSView::frame(this as *mut _) };
         let backing_frame = unsafe { NSView::convertRectToBacking(this as *mut _, frame) };
+        unsafe {
+            let ns_window: id = msg_send![this, window];
+            if !ns_window.is_null() {
+                let scale: CGFloat = NSWindow::backingScaleFactor(ns_window);
+                let layer: id = msg_send![this, layer];
+                if !layer.is_null() && scale > 0.0 {
+                    let current: CGFloat = msg_send![layer, contentsScale];
+                    if (current - scale).abs() > f64::EPSILON {
+                        let () = msg_send![layer, setContentsScale: scale];
+                    }
+                }
+            }
+        }
         let width = backing_frame.size.width;
         let height = backing_frame.size.height;
         if let Some(this) = Self::get_this(this) {
@@ -5185,18 +5220,27 @@ impl WindowView {
         this: &Object,
         _: Sel,
         layer: *mut Object,
-        _: CGFloat,
+        new_scale: CGFloat,
         _: *mut Object,
     ) -> BOOL {
-        log::trace!("layer_should_inherit_contents_scale_from_window");
+        log::trace!(
+            "layer_should_inherit_contents_scale_from_window new_scale={}",
+            new_scale
+        );
         let floating_card = Self::get_this(this)
             .and_then(|view| view.inner.try_borrow().ok().map(|i| i.floating_card))
             .unwrap_or(false);
         if floating_card {
             return NO;
         }
+        let scale = if new_scale > 0.0 { new_scale } else { 1.0 };
         unsafe {
-            let () = msg_send![layer, setContentsScale: 1.0];
+            let () = msg_send![layer, setContentsScale: scale];
+        }
+        if let Some(view) = Self::get_this(this) {
+            if let Ok(mut inner) = view.inner.try_borrow_mut() {
+                inner.screen_changed = true;
+            }
         }
         YES
     }
@@ -5208,8 +5252,20 @@ impl WindowView {
             // Use type method to get a instance of CAMetalLayer.
             // So that we don't have to worry about retaining/releasing it.
             let layer: id = msg_send![class, layer];
-            let () = msg_send![layer, setDelegate: view];
-            let () = msg_send![layer, setContentsScale: 1.0];
+            let view_ptr: id = view as *mut Object;
+            let () = msg_send![layer, setDelegate: view_ptr];
+            let ns_window: id = msg_send![view_ptr, window];
+            let scale: CGFloat = if !ns_window.is_null() {
+                NSWindow::backingScaleFactor(ns_window)
+            } else {
+                let main_screen = NSScreen::mainScreen(nil);
+                if !main_screen.is_null() {
+                    NSScreen::backingScaleFactor(main_screen)
+                } else {
+                    1.0
+                }
+            };
+            let () = msg_send![layer, setContentsScale: if scale > 0.0 { scale } else { 1.0 }];
             let () = msg_send![layer, setOpaque: NO];
             layer
         }
@@ -5629,6 +5685,10 @@ impl WindowView {
             cls.add_method(
                 sel!(windowDidChangeScreen:),
                 Self::did_change_screen as extern "C" fn(&mut Object, Sel, id),
+            );
+            cls.add_method(
+                sel!(windowDidChangeBackingProperties:),
+                Self::did_change_backing_properties as extern "C" fn(&mut Object, Sel, id),
             );
 
             cls.add_method(
