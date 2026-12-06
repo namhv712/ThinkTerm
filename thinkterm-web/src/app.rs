@@ -450,6 +450,8 @@ struct PluginPage {
 pub struct PaneCell<P: Platform, L: Link> {
     pub session: Arc<PaneSession<AppHost<P, L>>>,
     pub scroll_from_bottom: usize,
+    /// Last published `max_scroll` so the scrollbar updates when output grows.
+    pub last_max_scroll: usize,
     /// How far the top visible row is cut off at its top, in device px,
     /// always inside `[0, cell_h)`: the part of a row that smooth
     /// scrolling is through. Zero means the view sits on a row boundary,
@@ -483,6 +485,7 @@ impl<P: Platform, L: Link> PaneCell<P, L> {
             reconnect_stale: false,
             session,
             scroll_from_bottom: 0,
+            last_max_scroll: 0,
             scroll_px: 0.0,
             wheel_kept: 0.0,
             wheel_at: f64::NEG_INFINITY,
@@ -661,6 +664,9 @@ pub struct Inner<P: Platform, L: Link> {
     layout: Option<codec::ListPanesResponse>,
     /// Where the panes of the tab on show go, from that listing.
     tab_layout: Option<crate::layout::TabLayout>,
+    /// `tab_layout` scaled to this browser's own `(cols, rows)` grid so each
+    /// device keeps its own window layout instead of resizing to another device.
+    local_layout: Option<crate::layout::TabLayout>,
     /// Whether the page moves to whatever pane the desktop focuses. On by
     /// default: a page opened to "see my terminal" wants the one being
     /// used. Choosing a pane here turns it off.
@@ -1054,6 +1060,7 @@ impl<P: Platform, L: Link> App<P, L> {
             pane_fonts: Default::default(),
             layout: None,
             tab_layout: None,
+            local_layout: None,
             following: true,
             auto_claimed: None,
             held_lease: false,
@@ -2672,7 +2679,7 @@ impl<P: Platform, L: Link> App<P, L> {
     /// The divider under a point on the canvas, and the point's position
     /// along the divider's axis in device px.
     fn divider_under(inner: &Inner<P, L>, client_x: f64, client_y: f64) -> Option<(usize, f64)> {
-        let layout = inner.tab_layout.as_ref()?;
+        let layout = Self::drawn_layout(inner)?;
         let [left, top, _, _] = inner.canvas_rect;
         let pad = Self::pad(inner);
         let px = (client_x - left) * inner.dpr - pad.0 as f64;
@@ -2699,11 +2706,11 @@ impl<P: Platform, L: Link> App<P, L> {
         let dpr = inner.dpr;
         let hit = NEAR.iter().find_map(|d| {
             Self::divider_under(&inner, client_x, client_y + d)
-                .filter(|(i, _)| matches!(inner.tab_layout.as_ref().and_then(|l| l.dividers.get(*i)), Some(crate::layout::Divider::Row { .. })))
+                .filter(|(i, _)| matches!(Self::drawn_layout(&inner).and_then(|l| l.dividers.get(*i)), Some(crate::layout::Divider::Row { .. })))
                 .map(|(i, at)| (i, at - d * dpr))
                 .or_else(|| {
                     Self::divider_under(&inner, client_x + d, client_y)
-                        .filter(|(i, _)| matches!(inner.tab_layout.as_ref().and_then(|l| l.dividers.get(*i)), Some(crate::layout::Divider::Col { .. })))
+                        .filter(|(i, _)| matches!(Self::drawn_layout(&inner).and_then(|l| l.dividers.get(*i)), Some(crate::layout::Divider::Col { .. })))
                         .map(|(i, at)| (i, at - d * dpr))
                 })
         });
@@ -2741,7 +2748,7 @@ impl<P: Platform, L: Link> App<P, L> {
                 let step = {
                     let mut inner = self.inner.borrow_mut();
                     let Some((idx, start, sent)) = inner.drag_divider else {
-                        let over = Self::divider_under(&inner, x, y).and_then(|(i, _)| inner.tab_layout.as_ref()?.dividers.get(i).copied());
+                        let over = Self::divider_under(&inner, x, y).and_then(|(i, _)| Self::drawn_layout(&inner)?.dividers.get(i).copied());
                         let cursor = match over {
                             Some(crate::layout::Divider::Col { .. }) => "col-resize",
                             Some(crate::layout::Divider::Row { .. }) => "row-resize",
@@ -2752,7 +2759,7 @@ impl<P: Platform, L: Link> App<P, L> {
                     };
                     let [left, top, _, _] = inner.canvas_rect;
                     let pad = Self::pad(&inner);
-                    let divider = inner.tab_layout.as_ref().and_then(|l| l.dividers.get(idx).copied());
+                    let divider = Self::drawn_layout(&inner).and_then(|l| l.dividers.get(idx).copied());
                     let (pos, cell) = match divider {
                         Some(crate::layout::Divider::Col { .. }) => (
                             (x - left) * inner.dpr - pad.0 as f64,
@@ -3467,12 +3474,16 @@ impl<P: Platform, L: Link> App<P, L> {
                 }
                 inner.selecting = true;
                 inner.drag_pane = Some(hit.pane_id);
-                // A click is a real interaction: it takes the terminal over.
-                let link = inner.link.clone();
-                let tab_id = inner.tab_id;
-                self.spawn(async move {
-                    let _ = link.ensure_owner(tab_id).await;
-                });
+                // In shared mode, a click interacts locally without stealing
+                // viewport ownership or resizing other devices; only claim if
+                // nobody currently owns the tab.
+                if inner.link.lease().ownerless() {
+                    let link = inner.link.clone();
+                    let tab_id = inner.tab_id;
+                    self.spawn(async move {
+                        let _ = link.ensure_owner(tab_id).await;
+                    });
+                }
             }
             Pointer::Move if inner.selecting => {
                 if let Some(sel) = inner.panes.get_mut(&hit.pane_id).and_then(|c| c.selection.as_mut()) {
@@ -3680,6 +3691,51 @@ impl<P: Platform, L: Link> App<P, L> {
         true
     }
 
+    /// Jump or scrub `pane_id` to `from_bottom` rows above the tail (0 = live
+    /// bottom, `max` = oldest scrollback row). Used by the vertical scroll slider.
+    pub fn scroll_to(self: &Rc<Self>, pane_id: PaneId, from_bottom: f64) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.disconnected.is_some() {
+            return;
+        }
+        let place = Self::placements(&inner)
+            .into_iter()
+            .find(|p| p.pane_id == pane_id);
+        let rows_shown = place
+            .as_ref()
+            .map(|p| Self::shown_in(&inner, p).1)
+            .unwrap_or(inner.rows);
+        let cell_h = place
+            .as_ref()
+            .map(|p| Self::pane_cell(&inner, p).1)
+            .unwrap_or(inner.glyphs.metrics.cell_size.height as f64)
+            .max(1.0);
+        let smooth = inner.settings.scroll_mode.is_smooth();
+        let Some(cell) = inner.panes.get_mut(&pane_id) else {
+            return;
+        };
+        let session = Arc::clone(&cell.session);
+        let max = max_scroll(&Self::shown_dims(&session), rows_shown);
+        let target = if from_bottom.is_finite() {
+            from_bottom.clamp(0.0, max as f64)
+        } else {
+            0.0
+        };
+        if smooth && target > 0.0 && target < max as f64 {
+            let ceil_rows = (target.ceil() as usize).min(max);
+            let frac = (ceil_rows as f64 - target).clamp(0.0, 0.9999);
+            cell.scroll_from_bottom = ceil_rows;
+            cell.scroll_px = (frac * cell_h) as f32;
+        } else {
+            cell.scroll_from_bottom = (target.round() as usize).min(max);
+            cell.scroll_px = 0.0;
+        }
+        cell.last_max_scroll = max;
+        Self::notify(&inner);
+        drop(inner);
+        self.request_frame();
+    }
+
     pub fn focus(&self, focused: bool) {
         self.inner.borrow_mut().focused = focused;
         self.request_frame();
@@ -3755,9 +3811,26 @@ impl<P: Platform, L: Link> App<P, L> {
                         json.push(',');
                     }
                     let shown = Self::shown_in(inner, p);
+                    let nav_offset = Self::content_offset(inner, p) as f64 / dpr;
+                    let (pane_above, pane_max) = inner
+                        .panes
+                        .get(&p.pane_id)
+                        .map(|cell| {
+                            let max = max_scroll(&Self::shown_dims(&cell.session), shown.1);
+                            let ch_pane = inner
+                                .pane_fonts
+                                .get(&p.pane_id)
+                                .map(|f| f.glyphs.metrics.cell_size.height as f32)
+                                .unwrap_or(inner.glyphs.metrics.cell_size.height as f32)
+                                .max(1.0);
+                            let above = (cell.scroll_from_bottom as f32 - cell.scroll_px / ch_pane)
+                                .clamp(0.0, max as f32);
+                            (above, max)
+                        })
+                        .unwrap_or((0.0, 0));
                     json.push_str(&format!(
-                        "{{\"id\":{},\"left\":{},\"top\":{},\"cols\":{},\"rows\":{},\"content\":[{},{}],\"shown\":[{},{}]",
-                        p.pane_id, p.frame.left, p.frame.top, p.frame.cols, p.frame.rows, p.content.0, p.content.1, shown.0, shown.1
+                        "{{\"id\":{},\"left\":{},\"top\":{},\"cols\":{},\"rows\":{},\"content\":[{},{}],\"shown\":[{},{}],\"nav_offset\":{:.2},\"scroll\":[{:.3},{}]",
+                        p.pane_id, p.frame.left, p.frame.top, p.frame.cols, p.frame.rows, p.content.0, p.content.1, shown.0, shown.1, nav_offset, pane_above, pane_max
                     ));
                     // A pane that holds a plugin's page: whose, and how far
                     // under the frame's top its room starts, in CSS px, for
@@ -3795,23 +3868,13 @@ impl<P: Platform, L: Link> App<P, L> {
     }
 
     /// Draw the tab strip from what the page knows.
-    /// The desktop's cell in CSS px, from the canonical size's pixels.
-    fn desktop_cell_css(inner: &Inner<P, L>) -> Option<f64> {
-        inner
-            .link
-            .lease()
-            .canonical_size
-            .filter(|s| s.rows > 0 && s.dpi > 0)
-            .map(|s| s.pixel_height as f64 / s.rows as f64 * inner.platform.units_per_inch() / s.dpi as f64)
-    }
-
-    /// The bar above each pane, in CSS px.
+    /// The bar above each pane, in CSS px: strictly local to this device so
+    /// another device's font/DPI never rescales the browser's pane bars.
     fn nav_css(inner: &Inner<P, L>) -> f64 {
         if inner.platform.is_mobile() {
             return crate::navbar::MOBILE_NAV_CSS;
         }
-        let cell_css = inner.glyphs.metrics.cell_size.height as f64 / inner.dpr.max(0.1);
-        crate::navbar::nav_css(cell_css, Self::desktop_cell_css(inner))
+        crate::navbar::DESKTOP_NAV_CSS
     }
 
     /// The bar's height in device px. The pane gives up the rounded-up
@@ -3898,7 +3961,7 @@ impl<P: Platform, L: Link> App<P, L> {
         if Self::nav_rows(inner) == 0 {
             return views;
         }
-        if let Some(layout) = &inner.tab_layout {
+        if let Some(layout) = Self::drawn_layout(inner) {
             let dpr = inner.dpr.max(0.1);
             let cell_css = (
                 inner.glyphs.metrics.cell_size.width as f64 / dpr,
@@ -4826,7 +4889,7 @@ impl<P: Platform, L: Link> App<P, L> {
             let first_layout = inner.tab_layout.is_none();
             let before = (inner.focused_pane, inner.tab_layout.clone());
             let fresh = Self::apply_layout(&mut inner, layout, want);
-            // What a keystroke would claim follows the drawn layout.
+            // What a passive report sends follows the server's tab layout.
             if let Some(layout) = &inner.tab_layout {
                 let panes = Self::native_panes(&inner, layout);
                 let mut lease = link.lease_mut();
@@ -4914,11 +4977,14 @@ impl<P: Platform, L: Link> App<P, L> {
             let lease = inner.link.lease();
             // Handoff is exclusive: a terminal someone holds is taken by a
             // press on the card, never by a page merely opening.
+            // In shared mode, also never steal ownership from another active
+            // device merely by viewing the tab: only claim if ownerless.
             let held_exclusively = lease.needs_claim() && lease.owner.is_some();
+            let ownerless = lease.ownerless();
             let holds = lease.owns_viewport();
             drop(lease);
             inner.held_lease = holds;
-            showing && !holds && !held_exclusively
+            showing && !holds && ownerless && !held_exclusively
         };
         if claim {
             self.take_over_with(true);
@@ -5110,6 +5176,7 @@ impl<P: Platform, L: Link> App<P, L> {
                 || inner.platform.monotonic_ms() - inner.claimed_at > Self::PREVIEW_PATIENCE_MS
         });
         inner.tab_layout = Some(layout);
+        Self::sync_local_layout(inner);
         // Nor do the panes' previews give way to it.
         if answered {
             inner.claimed_layout = None;
@@ -8342,10 +8409,11 @@ impl<P: Platform, L: Link> App<P, L> {
                 lease.native = panes;
                 lease.native_root = Some(layout.size);
             }
+            Self::sync_local_layout(&mut inner);
         }
         self.request_frame();
-        // Update the holder's geometry. An explicit font change on a
-        // follower takes the terminal first.
+        // Font scaling is strictly local to this browser; only update the
+        // server if this browser already owns the tab viewport.
         let (link, tab_id, owns) = {
             let inner = self.inner.borrow();
             let owns = inner.link.lease().owns_viewport();
@@ -8359,48 +8427,20 @@ impl<P: Platform, L: Link> App<P, L> {
                 }
                 app.refresh_layout();
             });
-        } else {
-            self.take_over();
         }
     }
 
-    /// The font size this page wants (`viewport::choose_size_pt`): the
-    /// desktop's cell, and for a follower no larger than lets the whole
-    /// tab fit the canvas. `None` when the size is right or pinned by
-    /// `?font=`.
+    /// Each browser keeps its own font size (`base_size_pt`) rather than
+    /// rescaling its font to chase another device's cell height or grid when
+    /// another device interacts with the shared session.
     fn desired_size_pt(inner: &Inner<P, L>, dev_w: u32, dev_h: u32) -> Option<f64> {
         // A canvas with no room -- one machine's terminal behind another's
         // -- says nothing about the size anyone wants.
         if inner.font_pinned || dev_w <= 1 || dev_h <= 1 {
             return None;
         }
-        // Holding the tab, the page shows its own size; the desktop is
-        // the one following now.
-        if inner.link.lease().owns_viewport() {
-            let base = inner.base_size_pt;
-            return ((inner.glyphs.size_pt - base).abs() >= 0.125).then_some(base);
-        }
-        let (desktop, fit) = {
-            let lease = inner.link.lease();
-            (lease.canonical_size, lease.fit)
-        };
-        let desktop = desktop?;
-        let page_dpi = inner.platform.units_per_inch() * inner.dpr;
-        let dpi = page_dpi as u32;
-        let fonts = Rc::clone(&inner.fonts);
-        let cell = |pt: f64| {
-            fonts.metrics(pt, dpi).ok().map(|m| {
-                let r = crate::glyphs::RenderMetrics::with_font_metrics(&m);
-                (r.cell_size.width as f64, r.cell_size.height as f64)
-            })
-        };
-        let desktop_cell_h = (desktop.rows > 0 && desktop.dpi > 0 && desktop.pixel_height > 0)
-            .then(|| desktop.pixel_height as f64 / desktop.rows as f64 / desktop.dpi as f64 * page_dpi);
-        // Holding the terminal at this page's own shape, the tab takes the
-        // grid this window has at the desktop's cell size; only a follower
-        // shrinks the cell to show all of the desktop's tab.
-        let grid = (!fit && desktop.cols > 0 && desktop.rows > 0).then_some((desktop.cols, desktop.rows));
-        crate::viewport::choose_size_pt(cell, inner.glyphs.size_pt, desktop_cell_h, grid, (dev_w as f64, dev_h as f64))
+        let base = inner.base_size_pt;
+        ((inner.glyphs.size_pt - base).abs() >= 0.125).then_some(base)
     }
 
     /// The desktop's size changed: settle the font, and only then the
@@ -8473,6 +8513,7 @@ impl<P: Platform, L: Link> App<P, L> {
         let changed = cols != inner.cols || rows != inner.rows;
         inner.cols = cols;
         inner.rows = rows;
+        Self::sync_local_layout(&mut inner);
         inner.host.config.saw_rows(rows);
         // The bars are placed from the cell size, which may just have moved.
         Self::notify(&inner);
@@ -8859,10 +8900,30 @@ impl<P: Platform, L: Link> App<P, L> {
         }]
     }
 
+    /// Keep `local_layout` scaled to this browser's own `(cols, rows)` grid so
+    /// each device renders panes inside its own window dimensions regardless of
+    /// another device's terminal size.
+    fn sync_local_layout(inner: &mut Inner<P, L>) {
+        inner.local_layout = inner.tab_layout.as_ref().and_then(|layout| {
+            if inner.cols == 0
+                || inner.rows == 0
+                || (layout.cols == inner.cols && layout.rows == inner.rows)
+            {
+                return None;
+            }
+            Self::scaled_layout(inner, inner.cols, inner.rows)
+        });
+    }
+
     /// The tab as it is drawn and pointed at: the grid this page claimed,
-    /// while the server has yet to answer the claim, else the server's.
+    /// while the server has yet to answer the claim, else this browser's local
+    /// scaled layout, else the server's.
     fn drawn_layout(inner: &Inner<P, L>) -> Option<&crate::layout::TabLayout> {
-        inner.claimed_layout.as_ref().or(inner.tab_layout.as_ref())
+        inner
+            .claimed_layout
+            .as_ref()
+            .or(inner.local_layout.as_ref())
+            .or(inner.tab_layout.as_ref())
     }
 
     /// A pane's dimensions as it is drawn and pointed at: a preview of
@@ -8899,13 +8960,17 @@ impl<P: Platform, L: Link> App<P, L> {
         let surface = (w as f32, h as f32);
         let root_w = inner.glyphs.metrics.cell_size.width as f32;
         let root_h = inner.glyphs.metrics.cell_size.height as f32;
-        let owns = inner.link.lease().owns_viewport();
+        let (owns, may_type) = {
+            let lease = inner.link.lease();
+            (lease.owns_viewport(), lease.may_type())
+        };
         let placements = Self::placements(inner);
         let focused_palette = inner.focused().palette.clone();
         let pad = Self::pad(inner);
-        let tab = inner.tab_layout.as_ref().map(|l| (l.cols, l.rows)).unwrap_or((usize::MAX, usize::MAX));
+        let tab = Self::drawn_layout(inner).map(|l| (l.cols, l.rows)).unwrap_or((usize::MAX, usize::MAX));
         inner.quads.recycle();
         let smooth = inner.settings.scroll_mode.is_smooth();
+        let mut scroll_max_changed = false;
         for place in &placements {
             let (cols_shown, rows_shown) = Self::shown_in(inner, place);
             let offset = Self::content_offset(inner, place);
@@ -8918,6 +8983,10 @@ impl<P: Platform, L: Link> App<P, L> {
             let session = Arc::clone(&cell.session);
             let dims = Self::shown_dims(&session);
             let max = max_scroll(&dims, rows_shown);
+            if cell.last_max_scroll != max {
+                cell.last_max_scroll = max;
+                scroll_max_changed = true;
+            }
             if cell.scroll_from_bottom > max {
                 cell.scroll_from_bottom = max;
                 cell.scroll_px = 0.0;
@@ -9082,7 +9151,7 @@ impl<P: Platform, L: Link> App<P, L> {
                     cursor: &cursor,
                     palette: &palette,
                     selection: sel_range,
-                    focused: inner.focused && owns,
+                    focused: inner.focused && (owns || may_type),
                     reverse_video: dims.reverse_video,
                     surface,
                     origin,
@@ -9125,9 +9194,17 @@ impl<P: Platform, L: Link> App<P, L> {
                 }
             }
         }
+        if scroll_max_changed {
+            Self::notify(inner);
+        }
         let (cell_w, cell_h) = (root_w, root_h);
         // Dividers, centred in the gap cell like the desktop's.
-        if let Some(layout) = inner.claimed_layout.as_ref().or(inner.tab_layout.as_ref()) {
+        if let Some(layout) = inner
+            .claimed_layout
+            .as_ref()
+            .or(inner.local_layout.as_ref())
+            .or(inner.tab_layout.as_ref())
+        {
             let t = (inner.glyphs.metrics.underline_height.max(1)) as f32;
             let colour = focused_palette.split.to_linear();
             // Centred in the gap cell, and as long as the desktop's: half a

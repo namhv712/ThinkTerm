@@ -2051,15 +2051,14 @@ impl Mux {
         }
         drop(registrations);
         self.client_had_input(client_id);
-        let (mode, handoff_owner, viewport, ever_rendered) = {
+        let (mode, handoff_owner, tab_has_owner, viewport, ever_rendered) = {
             let lease = self.frontend_lease.lock();
+            let tab_state = lease.tabs.get(&tab_id);
             (
                 lease.access_mode,
                 lease.handoff_owner.clone(),
-                lease
-                    .tabs
-                    .get(&tab_id)
-                    .and_then(|state| state.viewports.get(client_id).cloned()),
+                tab_state.and_then(|state| state.owner.as_ref()).is_some(),
+                tab_state.and_then(|state| state.viewports.get(client_id).cloned()),
                 lease.ever_rendered.contains(client_id),
             )
         };
@@ -2071,11 +2070,19 @@ impl Mux {
                 handoff_owner.as_ref() == Some(client_id) || !ever_rendered
             }
             FrontendAccessMode::TmuxLatest => {
-                if let Some(viewport) = viewport {
-                    if let Err(err) = self.claim_frontend_viewport(client_id, tab_id, viewport) {
-                        log::error!("failed to apply claimed viewport for tab {tab_id}: {err:#}");
+                // Keep each connected device's own viewport stable when another
+                // device interacts: input is always accepted in shared mode,
+                // and only claims ownership when the tab currently has no owner.
+                if !tab_has_owner {
+                    if let Some(viewport) = viewport {
+                        if let Err(err) = self.claim_frontend_viewport(client_id, tab_id, viewport)
+                        {
+                            log::error!(
+                                "failed to apply claimed viewport for tab {tab_id}: {err:#}"
+                            );
+                        }
+                        self.forget_renderer_if_unregistered(client_id);
                     }
-                    self.forget_renderer_if_unregistered(client_id);
                 }
                 true
             }
@@ -2575,10 +2582,11 @@ impl Mux {
             if lease.access_mode != FrontendAccessMode::TmuxLatest {
                 return;
             }
-            lease
-                .tabs
-                .get(&tab_id)
-                .and_then(|state| state.viewports.get(ident.as_ref()).cloned())
+            let state = lease.tabs.get(&tab_id);
+            if state.and_then(|state| state.owner.as_ref()).is_some() {
+                return;
+            }
+            state.and_then(|state| state.viewports.get(ident.as_ref()).cloned())
         };
         if let Some(viewport) = viewport {
             if let Err(err) = self.claim_frontend_viewport(&ident, tab_id, viewport) {
@@ -5296,13 +5304,26 @@ mod tests {
             Some(false)
         );
 
+        // Input from another connected device is accepted in shared mode
+        // without stealing ownership or resizing the active owner's tab.
+        assert!(mux.registered_client_had_tab_input(&small, small_registration, tab_id));
+        assert_eq!(tab.get_size(), initial);
+        assert!(mux.client_owns_frontend_lease(&large, tab_id));
+        assert_eq!(
+            mux.registered_client_may_resize_tab(&large, large_registration, tab_id),
+            Some(true)
+        );
+        assert_eq!(
+            mux.registered_client_may_resize_tab(&small, small_registration, tab_id),
+            Some(false)
+        );
+
+        // Once the current owner disconnects, the surviving client claims the
+        // ownerless tab on its next input.
+        mux.unregister_client(&large, large_registration);
         assert!(mux.registered_client_had_tab_input(&small, small_registration, tab_id));
         assert_eq!(tab.get_size(), size(80, 24));
         assert!(mux.client_owns_frontend_lease(&small, tab_id));
-        assert_eq!(
-            mux.registered_client_may_resize_tab(&large, large_registration, tab_id),
-            Some(false)
-        );
     }
 
     #[test]

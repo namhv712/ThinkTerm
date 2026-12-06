@@ -80,6 +80,11 @@ impl Client {
         self.app.resize();
     }
 
+    /// Scroll `pane` to `from_bottom` rows above the tail (0 = live bottom).
+    pub fn scroll_to(&self, pane: u32, from_bottom: f64) {
+        self.app.scroll_to(pane as usize, from_bottom);
+    }
+
     /// The page put this machine's terminal on show (`true`) or behind
     /// another machine's. Hidden, it keeps its sessions but does not paint.
     pub fn set_shown(&self, shown: bool) {

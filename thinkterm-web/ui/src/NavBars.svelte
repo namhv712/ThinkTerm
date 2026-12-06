@@ -9,6 +9,7 @@
 
   import { armDrag } from './drag.svelte';
   import PluginPages from './PluginPages.svelte';
+  import ScrollBars from './ScrollBars.svelte';
   import { iconClass } from './tabicons.svelte';
   import { mobile } from './mobile.svelte';
 
@@ -101,6 +102,8 @@
   {/each}
   <!-- A plugin's page fills its pane's room, from under the pane's bar. -->
   <PluginPages />
+  <!-- Draggable vertical scroll slider on each pane's right edge. -->
+  <ScrollBars />
   {#each handles as h, i (i)}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <span class="grip" class:across={h.across} style="left:{px(h.x)}px;top:{px(h.y)}px;{h.across ? 'width' : 'height'}:{px(h.length)}px" onpointerdown={(ev) => grab(ev, h)}></span>

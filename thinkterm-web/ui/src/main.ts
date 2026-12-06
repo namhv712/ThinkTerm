@@ -106,12 +106,12 @@ if (theme === "light" || theme === "dark" || theme === "system") settings.theme 
 const requested = Number(params.get("font"));
 if (Number.isFinite(requested) && requested >= 6 && requested <= 72) settings.font = { mode: "pinned", pt: requested };
 
-// Without a pinned size the page takes the desktop's cell size once
-// attached; 12 is only what it draws with until then.
+// Each browser keeps its own font size instead of following another device's
+// cell dimensions when another client interacts with the shared session.
 const font = settings.font as { mode?: string; pt?: number } | undefined;
 const pinned = font?.mode === "pinned" ? Number(font.pt) : NaN;
-const fontPinned = Number.isFinite(pinned) && pinned >= 6 && pinned <= 72;
-const fontSize = fontPinned ? pinned : 12;
+const fontPinned = true;
+const fontSize = Number.isFinite(pinned) && pinned >= 6 && pinned <= 72 ? pinned : 12;
 // The CSS font stack the glyph fallback draws with. This is also how the
 // regional shape of a Han character is chosen; see canvas.rs.
 const glyphFont = params.get("glyphfont") || "";

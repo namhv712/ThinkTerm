@@ -329,6 +329,26 @@ body[data-side=off]:not([data-mobile]) #side .list { top: var(--tabs); }
 #panes .ppage .plugin { position: absolute; inset: 0; overflow: hidden; }
 #panes .ppage .plugin canvas { display: block; touch-action: none; outline: none; }
 #panes .ppage .plugin .msg { position: absolute; left: 12px; right: 12px; top: 8px; color: var(--muted); font-size: 13px; }
+#panes .vscroll { position: absolute; width: 16px; pointer-events: auto; touch-action: none; user-select: none; cursor: pointer; z-index: 4; }
+#panes .vscroll-rail { position: absolute; right: 3px; top: 0; bottom: 0; width: 6px; border-radius: 999px; background: rgba(255, 255, 255, 0.08); opacity: 0.45; transition: width 120ms ease, opacity 120ms ease, background 120ms ease; }
+#panes .vscroll-thumb { position: absolute; right: 3px; width: 6px; min-height: 28px; border-radius: 999px; background: rgba(255, 255, 255, 0.34); transition: width 120ms ease, background 120ms ease; }
+#panes .vscroll.scrolled .vscroll-thumb { background: rgba(255, 255, 255, 0.5); }
+#panes .vscroll:hover .vscroll-rail,
+#panes .vscroll.dragging .vscroll-rail { width: 10px; opacity: 0.9; background: rgba(255, 255, 255, 0.14); }
+#panes .vscroll:hover .vscroll-thumb,
+#panes .vscroll.dragging .vscroll-thumb { width: 10px; background: var(--accent); }
+:root[data-theme="light"] #panes .vscroll-rail { background: rgba(0, 0, 0, 0.08); }
+:root[data-theme="light"] #panes .vscroll-thumb { background: rgba(0, 0, 0, 0.28); }
+:root[data-theme="light"] #panes .vscroll.scrolled .vscroll-thumb { background: rgba(0, 0, 0, 0.44); }
+:root[data-theme="light"] #panes .vscroll:hover .vscroll-rail,
+:root[data-theme="light"] #panes .vscroll.dragging .vscroll-rail { background: rgba(0, 0, 0, 0.14); }
+:root[data-theme="light"] #panes .vscroll:hover .vscroll-thumb,
+:root[data-theme="light"] #panes .vscroll.dragging .vscroll-thumb { background: var(--accent); }
+body[data-mobile] #panes .vscroll { width: 24px; }
+body[data-mobile] #panes .vscroll-rail { right: 4px; width: 8px; opacity: 0.65; }
+body[data-mobile] #panes .vscroll-thumb { right: 4px; width: 8px; min-height: 36px; }
+body[data-mobile] #panes .vscroll.dragging .vscroll-rail,
+body[data-mobile] #panes .vscroll.dragging .vscroll-thumb { width: 12px; }
 /* See-through: the canvas paints the box under it, and what is drawn over it. */
 .plugin .pfield { position: absolute; box-sizing: border-box; margin: 0; background: transparent; border: 1px solid transparent; color: var(--text); font: 400 14px var(--ui); outline: none; user-select: text; -webkit-user-select: text; }
 .plugin textarea.pfield { line-height: 20px; resize: none; }
