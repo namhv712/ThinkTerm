@@ -1,7 +1,10 @@
 <script lang="ts">
-  // Draggable vertical scroll slider for each terminal pane with scrollback.
-  // Mounted inside #panes so it shares the canvas's exact geometry on desktop
-  // and mobile without interfering with terminal selection or touch gestures.
+  // Draggable vertical scroll slider for each terminal pane.
+  // - In normal terminal panes (scrollback buffer), scrubbing moves through the
+  //   scrollback content directly via `scroll_to`.
+  // - In TUI / alt-screen / mouse-grabbed panes (Claude Code, Codex, vim, tmux,
+  //   less, etc.), scrubbing streams wheel events via `scroll_content` to scroll
+  //   the application's internal content.
   import { handle } from './client';
   import { views } from './client.svelte';
   import { mobile } from './mobile.svelte';
@@ -15,6 +18,7 @@
     shown?: [number, number];
     nav_offset?: number;
     scroll?: [number, number];
+    content_scroll?: boolean;
     page?: { plugin: string; offset: number };
   };
 
@@ -32,14 +36,25 @@
     above: number;
     max: number;
     shownRows: number;
+    contentScroll: boolean;
     ratio: number;
     thumbPct: number;
   };
 
+  type ScrollClient = {
+    scroll_to?: (pane: number, from_bottom: number) => void;
+    scroll_content?: (pane: number, lines: number) => void;
+  };
+
   const px = (n: number) => n.toFixed(2);
+  // Pixels of vertical drag per TUI content scroll notch.
+  const PX_PER_CONTENT_LINE = 12;
 
   let draggingId = $state<number | null>(null);
   let dragGrabOffset = 0;
+  let contentDragLastY = 0;
+  let contentDragAccum = 0;
+  let contentThumbRatio = $state<Record<number, number>>({});
 
   const bars = $derived.by((): BarModel[] => {
     try {
@@ -54,7 +69,9 @@
       for (const pane of layout.panes ?? []) {
         if (pane.page) continue;
         const [aboveRaw, max] = pane.scroll ?? [0, 0];
-        if (!(max > 0)) continue;
+        const contentScroll = Boolean(pane.content_scroll);
+        if (!contentScroll && !(max > 0)) continue;
+
         const above = Math.max(0, Math.min(max, aboveRaw));
         const shownRows = Math.max(1, pane.shown?.[1] ?? pane.rows);
         const navOffset = Math.max(0, pane.nav_offset ?? 0);
@@ -71,9 +88,16 @@
           ? `top:${px(topPx)}px;bottom:4px`
           : `top:${px(topPx)}px;height:${px(Math.max(32, pane.rows * ch - navOffset - 8))}px`;
 
-        const totalRows = shownRows + max;
-        const thumbPct = Math.max(8, Math.min(100, (shownRows / totalRows) * 100));
-        const ratio = Math.max(0, Math.min(1, 1 - above / max));
+        let thumbPct: number;
+        let ratio: number;
+        if (contentScroll) {
+          thumbPct = 18;
+          ratio = contentThumbRatio[pane.id] ?? 0.5;
+        } else {
+          const totalRows = shownRows + max;
+          thumbPct = Math.max(8, Math.min(100, (shownRows / totalRows) * 100));
+          ratio = Math.max(0, Math.min(1, 1 - above / max));
+        }
 
         out.push({
           id: pane.id,
@@ -81,6 +105,7 @@
           above,
           max,
           shownRows,
+          contentScroll,
           ratio,
           thumbPct,
         });
@@ -91,16 +116,35 @@
     }
   });
 
-  function scrollFromPointer(track: HTMLElement, bar: BarModel, clientY: number) {
+  function scrollClient(): ScrollClient | null {
+    return handle.client as ScrollClient | null;
+  }
+
+  function pointerRatio(track: HTMLElement, bar: BarModel, clientY: number): number {
     const trackRect = track.getBoundingClientRect();
     const thumb = track.querySelector<HTMLElement>('.vscroll-thumb');
     const thumbH = thumb ? thumb.getBoundingClientRect().height : Math.max(28, (trackRect.height * bar.thumbPct) / 100);
     const usable = Math.max(1, trackRect.height - thumbH);
     const top = Math.max(0, Math.min(usable, clientY - trackRect.top - dragGrabOffset));
-    const ratio = top / usable;
+    return top / usable;
+  }
+
+  function scrollFromPointer(track: HTMLElement, bar: BarModel, clientY: number) {
+    const ratio = pointerRatio(track, bar, clientY);
+    if (bar.contentScroll) {
+      contentThumbRatio = { ...contentThumbRatio, [bar.id]: ratio };
+      const dy = clientY - contentDragLastY;
+      contentDragLastY = clientY;
+      contentDragAccum += dy / PX_PER_CONTENT_LINE;
+      const lines = Math.trunc(contentDragAccum);
+      if (lines !== 0) {
+        contentDragAccum -= lines;
+        scrollClient()?.scroll_content?.(bar.id, lines);
+      }
+      return;
+    }
     const fromBottom = (1 - ratio) * bar.max;
-    const client = handle.client as { scroll_to?: (pane: number, from_bottom: number) => void } | null;
-    client?.scroll_to?.(bar.id, fromBottom);
+    scrollClient()?.scroll_to?.(bar.id, fromBottom);
   }
 
   function onPointerDown(ev: PointerEvent, bar: BarModel) {
@@ -110,14 +154,24 @@
     ev.stopPropagation();
     track.setPointerCapture(ev.pointerId);
     draggingId = bar.id;
+    contentDragLastY = ev.clientY;
+    contentDragAccum = 0;
 
     const thumb = track.querySelector<HTMLElement>('.vscroll-thumb');
     const thumbRect = thumb?.getBoundingClientRect();
-    if (thumbRect && ev.clientY >= thumbRect.top && ev.clientY <= thumbRect.bottom) {
+    const hitThumb = Boolean(thumbRect && ev.clientY >= thumbRect.top && ev.clientY <= thumbRect.bottom);
+    if (hitThumb && thumbRect) {
       dragGrabOffset = ev.clientY - thumbRect.top;
     } else {
       dragGrabOffset = (thumbRect?.height ?? 32) / 2;
-      scrollFromPointer(track, bar, ev.clientY);
+      if (bar.contentScroll) {
+        const ratio = pointerRatio(track, bar, ev.clientY);
+        const dir = thumbRect ? (ev.clientY < thumbRect.top ? -5 : 5) : 0;
+        contentThumbRatio = { ...contentThumbRatio, [bar.id]: ratio };
+        if (dir !== 0) scrollClient()?.scroll_content?.(bar.id, dir);
+      } else {
+        scrollFromPointer(track, bar, ev.clientY);
+      }
     }
   }
 
@@ -137,6 +191,7 @@
       track.releasePointerCapture(ev.pointerId);
     }
     draggingId = null;
+    contentDragAccum = 0;
   }
 
   function thumbStyle(bar: BarModel): string {
@@ -147,18 +202,18 @@
 </script>
 
 {#each bars as bar (bar.id)}
-  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <div
     class="vscroll"
     class:dragging={draggingId === bar.id}
-    class:scrolled={bar.above > 0.5}
+    class:scrolled={bar.contentScroll || bar.above > 0.5}
     style={bar.style}
     role="slider"
-    aria-label="Terminal scroll"
+    tabindex={0}
+    aria-label="Terminal content scroll"
     aria-orientation="vertical"
     aria-valuemin={0}
-    aria-valuemax={bar.max}
-    aria-valuenow={Math.round(bar.max - bar.above)}
+    aria-valuemax={bar.contentScroll ? 100 : bar.max}
+    aria-valuenow={bar.contentScroll ? Math.round(bar.ratio * 100) : Math.round(bar.max - bar.above)}
     onpointerdown={(ev) => onPointerDown(ev, bar)}
     onpointermove={(ev) => onPointerMove(ev, bar)}
     onpointerup={(ev) => onPointerUp(ev, bar)}

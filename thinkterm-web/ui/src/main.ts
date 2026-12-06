@@ -106,12 +106,12 @@ if (theme === "light" || theme === "dark" || theme === "system") settings.theme 
 const requested = Number(params.get("font"));
 if (Number.isFinite(requested) && requested >= 6 && requested <= 72) settings.font = { mode: "pinned", pt: requested };
 
-// Each browser keeps its own font size instead of following another device's
-// cell dimensions when another client interacts with the shared session.
+// Without a pinned size the page takes the desktop's cell size once
+// attached; 12 is only what it draws with until then.
 const font = settings.font as { mode?: string; pt?: number } | undefined;
 const pinned = font?.mode === "pinned" ? Number(font.pt) : NaN;
-const fontPinned = true;
-const fontSize = Number.isFinite(pinned) && pinned >= 6 && pinned <= 72 ? pinned : 12;
+const fontPinned = Number.isFinite(pinned) && pinned >= 6 && pinned <= 72;
+const fontSize = fontPinned ? pinned : 12;
 // The CSS font stack the glyph fallback draws with. This is also how the
 // regional shape of a Han character is chosen; see canvas.rs.
 const glyphFont = params.get("glyphfont") || "";
@@ -140,9 +140,12 @@ async function fetchFont(url: string): Promise<Uint8Array> {
 
 try {
   setBoot("Loading ThinkTerm…", false, 0);
-  const glueUrl = new URL("pkg/thinkterm_web.js", document.baseURI).href;
+  const wasmRev = (import.meta as ImportMeta & { env?: { VITE_WASM_REV?: string } }).env?.VITE_WASM_REV ?? "";
+  const wasmQuery = wasmRev ? `?v=${encodeURIComponent(wasmRev)}` : "";
+  const glueUrl = new URL(`pkg/thinkterm_web.js${wasmQuery}`, document.baseURI).href;
+  const wasmUrl = new URL(`pkg/thinkterm_web_bg.wasm${wasmQuery}`, document.baseURI).href;
   const mod = await import(/* @vite-ignore */ glueUrl) as Glue;
-  await mod.default();
+  await mod.default({ module_or_path: wasmUrl });
   const check = params.get("check");
   if (check === "fallback") {
     // Deliberately before the WebGPU check: this one draws on a 2D canvas

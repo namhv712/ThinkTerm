@@ -25,6 +25,17 @@ https://github.com/user-attachments/assets/7317e369-db86-463f-9379-a8a2ed4b602b
 
 </details>
 
+## What's Different in This Fork
+
+Built on upstream [RoversX/ThinkTerm](https://github.com/RoversX/ThinkTerm) (`0.6.8`) with practical upgrades for daily self-hosted desktop + browser + mobile workflows:
+
+- **Password-only web sign-in** — Replaces URL token links with a clean password gate (`PBKDF2-HMAC-SHA256`, rate-limited login, `HttpOnly; SameSite=Strict` session cookies). Set your password in desktop **Settings → Web**, `config.web_servers[].password`, or `THINKTERM_WEB_PASSWORD`.
+- **Custom web port & HTTPS toggle in Settings → Web** — Pick your listen port and toggle built-in HTTPS on or off right in the desktop UI (works cleanly with LAN access, reverse proxies, and Cloudflare Tunnels).
+- **Shared multi-device access by default** — Desktop and browser sessions join together in shared (`TmuxLatest`) mode without blocking takeover overlays; whichever device you interact with takes over the PTY size so terminal content reflows to your active screen.
+- **Draggable vertical content scroll slider (Web UI)** — Mouse- and touch-friendly right-edge slider per pane that scrubs scrollback in normal shells and streams scroll events into TUI / alt-screen apps (Claude Code, Codex, vim, tmux, less). Automatically hidden when a pane has no scrollable content.
+- **Crisp macOS Retina text** — Fixes `CAMetalLayer` backing scale across display changes and enables `Light` hinting + FreeType stem darkening by default on macOS.
+- **Cache-safe WebAssembly reloads** — Pairs `pkg/thinkterm_web.js` and `pkg/thinkterm_web_bg.wasm` with a build-time SHA-256 query hash and `no-store` headers so CDN/browser caches never break with WASM/JS mismatches after rebuilds.
+
 ## Performance
 
 Throughput compared with WezTerm, measured with kitty's `kitten __benchmark__` on the same Mac (MB/s, higher is better).

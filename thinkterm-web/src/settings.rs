@@ -144,7 +144,7 @@ impl Default for WebSettings {
         Self {
             language: thinkterm_i18n::SYSTEM_PREFERENCE.to_string(),
             theme: Theme::Dark,
-            font: FontMode::Pinned { pt: 12.0 },
+            font: FontMode::Follow,
             hover_reveal: true,
             agents_panel: false,
             palette_hotkey: Hotkey::CmdK,
@@ -340,6 +340,6 @@ mod tests {
         assert!(s.set("colour", "1").is_err());
         assert!(s.set("theme", "\"blue\"").is_err());
         let json = serde_json::to_value(&s).unwrap();
-        assert_eq!(json["font"], serde_json::json!({"mode": "pinned", "pt": 12.0}));
+        assert_eq!(json["font"], serde_json::json!({"mode": "follow"}));
     }
 }

@@ -1450,14 +1450,6 @@ impl super::TermWindow {
         {
             return;
         }
-        // In shared mode (`TmuxLatest`), interaction never steals viewport
-        // ownership from another live device; only seed an ownerless tab.
-        if self.active_frontend_access_state().map(|state| state.mode)
-            == Some(mux::FrontendAccessMode::TmuxLatest)
-            && self.tab_frontend_viewport_ownership(&tab) == Some(false)
-        {
-            return;
-        }
 
         if tab
             .get_active_pane()
@@ -1884,11 +1876,6 @@ impl super::TermWindow {
         }
 
         if active_pane.downcast_ref::<ClientPane>().is_none() {
-            if !self.tab_owns_frontend_viewport(&tab) {
-                self.report_frontend_viewport_for_tab(&tab);
-                self.invalidate_window();
-                return;
-            }
             self.refresh_pane_tree_slack(&tab);
             tab.resize(self.terminal_size);
             self.reapply_collapsed_panes_for_tab(tab_id);

@@ -33,7 +33,7 @@ export const views = $state({
   settings: {
     language: 'system',
     theme: 'dark',
-    font: { mode: 'pinned', pt: 12 },
+    font: { mode: 'follow' },
     'hover-reveal': true,
     'agents-panel': false,
     'palette-hotkey': 'cmd-k',

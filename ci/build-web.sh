@@ -50,7 +50,10 @@ UI=thinkterm-web/ui
 if [ ! -d "$UI/node_modules" ] || [ "$UI/package-lock.json" -nt "$UI/node_modules/.package-lock.json" ]; then
   bash ci/retry.sh npm ci --prefix "$UI" --no-audit --no-fund
 fi
-npm run --prefix "$UI" --silent build
+# Embed a content hash of the wasm binary into the Vite build so pkg/thinkterm_web.js
+# and pkg/thinkterm_web_bg.wasm are always fetched as a matching pair across CDN/browser caches.
+WASM_REV=$( (shasum -a 256 "$OUT/pkg/thinkterm_web_bg.wasm" 2>/dev/null || sha256sum "$OUT/pkg/thinkterm_web_bg.wasm") | awk '{print substr($1, 1, 12)}' )
+VITE_WASM_REV="$WASM_REV" npm run --prefix "$UI" --silent build
 # Precompress what a browser will take compressed. The mux server sends a
 # .gz sibling as it is when the client accepts gzip, so this cost is paid
 # once here instead of per request, and -9 beats what a server would spend

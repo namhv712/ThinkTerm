@@ -85,6 +85,12 @@ impl Client {
         self.app.scroll_to(pane as usize, from_bottom);
     }
 
+    /// Scroll a TUI/mouse-grabbed `pane`'s internal content by `lines`
+    /// (negative = up, positive = down).
+    pub fn scroll_content(&self, pane: u32, lines: i32) {
+        self.app.scroll_content(pane as usize, lines);
+    }
+
     /// The page put this machine's terminal on show (`true`) or behind
     /// another machine's. Hidden, it keeps its sessions but does not paint.
     pub fn set_shown(&self, shown: bool) {

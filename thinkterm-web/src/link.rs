@@ -580,12 +580,8 @@ impl WsLink {
             if !lease.may_type() {
                 return Ok(false);
             }
-            // In shared mode (`TmuxLatest`), input is accepted without
-            // stealing viewport ownership from another active device. Only
-            // claim ownership when the tab currently has no owner.
-            if !lease.ownerless() {
-                return Ok(true);
-            }
+            // An interaction here takes the terminal at this page's own
+            // shape, as the desktop's window takes it at its own.
             lease.fit = true;
         }
         self.claim(tab_id).await

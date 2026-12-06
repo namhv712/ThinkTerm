@@ -702,6 +702,15 @@ async fn send_file<S: AsyncWrite + Unpin>(
             .await;
         }
     };
+    // Never let intermediate proxies/CDNs (like Cloudflare) serve a stale
+    // index.html or mismatched unhashed wasm-bindgen glue/wasm pair.
+    let cache_control = if path.file_name().and_then(|n| n.to_str()) == Some("index.html")
+        || path.components().any(|c| c.as_os_str() == "pkg")
+    {
+        "no-cache, no-store, must-revalidate"
+    } else {
+        "no-cache"
+    };
     // A reload asks whether what it holds is still current; when it is,
     // that is a few dozen bytes instead of the whole bundle again.
     let tag = etag(len, mtime);
@@ -713,7 +722,7 @@ async fn send_file<S: AsyncWrite + Unpin>(
                 &[
                     ("ETag", tag),
                     ("Vary", "Accept-Encoding"),
-                    ("Cache-Control", "no-cache"),
+                    ("Cache-Control", cache_control),
                 ],
                 None,
             );
@@ -727,7 +736,7 @@ async fn send_file<S: AsyncWrite + Unpin>(
         // The type of what was asked for, not of the .gz that carries it.
         ("Content-Type", content_type(path)),
         ("Vary", "Accept-Encoding"),
-        ("Cache-Control", "no-cache"),
+        ("Cache-Control", cache_control),
     ];
     if packed.is_some() {
         extra.push(("Content-Encoding", "gzip"));
