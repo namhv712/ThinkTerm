@@ -1,0 +1,57 @@
+# The portability sentinel. The terminal core and the mux protocol must
+# always build AND run on wasm32-unknown-unknown -- not because a web build
+# ships today, but because wasm is the strictest target there is: no
+# threads, no files, no processes, no sockets. Code that passes here is
+# clean for every future pure client (web, Android, iOS). If this job goes
+# red, something native leaked below the protocol line; fix the leak, don't
+# gate the job.
+#
+# Two teeth, because they bite different things:
+#  * the compile check catches dependency leaks -- C libraries, unix-only
+#    crates, impls that don't exist off unix/windows (OsString serde);
+#  * the probe run catches std APIs that compile everywhere but panic on
+#    wasm (thread::spawn, SystemTime::now, fs) on the paths it exercises.
+name: wasm-sentinel
+
+# Manual only, like ci.yml: start it from the Actions tab. This is the one
+# place the browser client is compiled for the target it actually ships to.
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: wasm-sentinel-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # Submodules too: thinkterm-web `include_str!`s its icons from
+      # third_party/lucide, so a bare checkout fails to compile it.
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch, pinned
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-on-failure: true
+      # Dev-dependencies are not checked here (cargo check builds none):
+      # thinkterm-session's tests run natively and lean on async-executor.
+      - name: Check the portable core for wasm32
+        run: |
+          cargo check -p thinkterm-proto -p codec -p thinkterm-session \
+            -p thinkterm-render -p thinkterm-font-core -p thinkterm-font-web \
+            -p thinkterm-web -p wezterm-term -p termwiz \
+            --target wasm32-unknown-unknown
+      - name: Run the terminal core in a wasm VM
+        run: |
+          cargo build -p wasm-probe --target wasm32-unknown-unknown --release
+          node wasm-probe/run-probe.js \
+            target/wasm32-unknown-unknown/release/wasm_probe.wasm

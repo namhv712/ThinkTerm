@@ -1,0 +1,143 @@
+/.tag
+.DS_Store
+dhat-heap.json
+/docs/_site
+/docs/favicon.png
+/docs/favicon.svg
+/docs/fonts/*
+/mkdocs.yml
+/PKGBUILD
+/WezTerm*.zip
+/WezTerm*.exe
+/wezterm*.deb
+/wezterm*.tar.xz
+/pkg
+/target/
+# Fetched by ci/windows-arm64-assets.sh
+/assets/windows/arm64/
+/wezterm-char-props/codegen/target
+/wezterm-char-props/codegen/Cargo.lock
+/termwiz/codegen/target
+/termwiz/codegen/Cargo.lock
+/gh_pages/
+/.cache/
+/.soul/
+/docs/releases.json
+/docs/SUMMARY.md
+/docs/cli/cli/index.md
+/docs/recipes/index.md
+/docs/colorschemes/**/index.md
+/docs/colorschemes/scheme.css
+/docs/colorschemes/scheme.js
+/docs/config/lua/color/index.md
+/docs/config/lua/config/index.md
+/docs/config/lua/gui-events/index.md
+/docs/config/lua/keyassignment/index.md
+/docs/config/lua/keyassignment/CopyMode/index.md
+/docs/config/lua/mux-events/index.md
+/docs/config/lua/mux-window/index.md
+/docs/config/lua/MuxDomain/index.md
+/docs/config/lua/MuxTab/index.md
+/docs/config/lua/MuxPane/index.md
+/docs/config/lua/pane/index.md
+/docs/config/lua/wezterm.color/index.md
+/docs/config/lua/wezterm.gui/index.md
+/docs/config/lua/wezterm.mux/index.md
+/docs/config/lua/wezterm.procinfo/index.md
+/docs/config/lua/wezterm.serde/index.md
+/docs/config/lua/wezterm.time/index.md
+/docs/config/lua/wezterm.time/Time/index.md
+/docs/config/lua/wezterm.url/index.md
+/docs/config/lua/wezterm/index.md
+/docs/config/lua/window-events/index.md
+/docs/config/lua/window/index.md
+/docs/mermaid.min.js
+**/*.rs.bk
+.*.sw*
+/esctest.log
+/AppDir
+/WezTerm*.AppImage
+/WezTerm*.AppImage.zsync
+/WezTerm-macos-*
+/wezterm*-src.tar.gz
+/wezterm-linuxbrew.rb
+/wezterm.rb
+/perf.data*
+.idea/
+/winget-pkgs
+/assets/flatpak/generated-sources.json
+__pycache__/
+*.py[cod]
+/nix/result
+/research/
+/docs/
+# Packaging output. The ThinkTerm-/thinkterm- names are what ci/deploy.sh and
+# ci/appimage.sh produce now; the WezTerm-/wezterm- ones above are kept for
+# anything left over from before the rename.
+/ThinkTerm-*.zip
+/ThinkTerm-*.exe
+/ThinkTerm-*.AppImage
+/ThinkTerm-*.AppImage.zsync
+/ThinkTerm-macos-*
+/thinkterm*.deb
+/thinkterm*.rpm
+/thinkterm*.tar.xz
+/thinkterm*.tar.gz
+/thinkterm.spec
+/thinkterm.rb
+
+*.md
+
+# Keep translated project READMEs under version control.
+!/readme-i18n/README.*.md
+
+# Keep the contributor agreement visible in new pull requests.
+!/.github/pull_request_template.md
+
+# Keep the security policy where GitHub looks for it.
+!/SECURITY.md
+
+# Keep ThinkTerm-specific design documentation under version control.
+!/docs/
+/docs/*
+!/docs/thinkterm/
+!/docs/thinkterm/*.md
+
+# Keep CI documentation under version control despite the blanket *.md rule.
+!/ci/legacy-workflows/README.md
+
+# Keep the agent skills under version control, with the files they send an
+# agent to read; `npx skills add` installs them from GitHub.
+!/skills/*/*.md
+
+# well...
+/.claude
+
+# Built browser bundle (ci/build-web.sh): wasm-bindgen's pkg/, the fonts,
+# and the page Vite builds from thinkterm-web/ui
+/thinkterm-web/www/pkg/
+/thinkterm-web/www/fonts/
+/thinkterm-web/www/assets/
+/thinkterm-web/www/index.html
+/thinkterm-web/www/schemes.json
+/thinkterm-web/www/*.gz
+/thinkterm-web/ui/node_modules/
+
+# Local credentials and native release output. The privacy hook also rejects
+# these if they are force-added; ignore rules do not protect tracked files.
+/ci/privacy-local.txt
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+*.p12
+*.pfx
+*.keystore
+*.jks
+*.apk
+*.aab
+*.ipa
+*.dmg
+
+!/ci/PRIVACY.md

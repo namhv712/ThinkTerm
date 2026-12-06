@@ -1,0 +1,316 @@
+package com.roversx.thinkterm
+
+import android.Manifest
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.core.os.BundleCompat
+import com.roversx.thinkterm.applock.AppLock
+import com.roversx.thinkterm.applock.AppLockGate
+import com.roversx.thinkterm.applock.AppLockTexts
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        // 15 and later lay every screen out under the system's bars by
+        // themselves; 13 and 14 are asked to, so the app looks the same.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
+        // The core opens the faces as files, so they leave the APK once.
+        Assets.install(this)
+        AppSettings.get(this)
+        L10n.load(this)
+        Schemes.load(this)
+        AppLanguage.tag = AppSettings.get(this).language
+        // On, a fresh start opens locked (Settings > Security).
+        AppLock.init(this)
+        // A security key signs SSH sign-ins through its sheet.
+        SecurityKeys.install(this)
+        restoreHeld(savedInstanceState)
+        val debuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        GlassProbe.on = debuggable && intent.getBooleanExtra("glass_probe", false)
+        if (debuggable) intent.getStringExtra("security_key_preview")?.let { SecurityKeys.preview(it) }
+        // Opened from an agent's notification: it is shown once the app is up.
+        if (savedInstanceState == null) AgentLinks.take(intent)
+        val store = HostStore.get(this)
+        // The tailnet ThinkTerm joins by itself is up before any host of it
+        // is dialled.
+        TailnetStore.init(this, store)
+        Sessions.watchSystem(this)
+        if (debuggable && intent.getBooleanExtra("tailnet_test", false)) TailnetStore.debugJoin() else TailnetStore.apply()
+        // A fresh start opens on the starry sky; a screen made again does
+        // not. A first run with no host kept has its pages on it, and so
+        // does a debug start asked to (`replay_onboarding`), hosts or not.
+        val sky = savedInstanceState == null && !LaunchSky.played
+        val settings = AppSettings.get(this)
+        val replay = debuggable && intent.getBooleanExtra("replay_onboarding", false)
+        val firstRun = sky && (replay || !settings.onboarded && store.hosts.isEmpty())
+        setContent {
+            // The app follows the system's light or dark; the terminal's
+            // screen follows its scheme instead (TerminalChrome).
+            MaterialTheme(colorScheme = appColors(isSystemInDarkTheme()), shapes = appShapes) {
+                Box(Modifier.fillMaxSize()) {
+                    LaunchSkyHost(
+                        play = sky,
+                        onboard = firstRun,
+                        pages = { enter, travel -> Onboarding(store, travel) { settings.onboarded = true; enter() } },
+                    ) { Locked { Root(store, debuggable) } }
+                    // Over everything while a security key is asked for.
+                    SecurityKeySheet()
+                }
+            }
+        }
+    }
+
+    // A key held to the phone is read while the app is in front.
+    override fun onResume() {
+        super.onResume()
+        SecurityKeys.attach(this)
+    }
+
+    override fun onPause() {
+        SecurityKeys.detach(this)
+        super.onPause()
+    }
+
+    /// A notification's tap while the app is up: its agent is shown.
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        AgentLinks.take(intent)
+    }
+
+    /// What another app hands back (a file or a photo picked) while the app
+    /// is locked waits for the lock to lift, so nothing picked is uploaded
+    /// before the check passes. The result API's launchers hear it from
+    /// here, whichever screen launched them. Kept as data, in the saved
+    /// state too, so a screen made again still has it.
+    @Deprecated("Overridden only to hold results while locked")
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        val result = Bundle().apply {
+            putInt(HELD_REQUEST, requestCode)
+            putInt(HELD_RESULT, resultCode)
+            putParcelable(HELD_DATA, data)
+        }
+        if (!hold(result)) super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    private val held = ArrayList<Bundle>()
+
+    /// Keeps `result` until the lock lifts; false, and nothing kept, when
+    /// the app is not locked.
+    private fun hold(result: Bundle): Boolean {
+        held += result
+        if (AppLock.holdWhileLocked { deliver(result) }) return true
+        held.remove(result)
+        return false
+    }
+
+    /// A screen gone since hands nothing on: the one made in its place
+    /// took its results over (`restoreHeld`).
+    @Suppress("DEPRECATION")
+    private fun deliver(result: Bundle) {
+        if (isDestroyed || !held.remove(result)) return
+        super.onActivityResult(
+            result.getInt(HELD_REQUEST),
+            result.getInt(HELD_RESULT),
+            BundleCompat.getParcelable(result, HELD_DATA, Intent::class.java),
+        )
+    }
+
+    /// Held results of the screen this one replaces: kept again while
+    /// locked, handed on at once otherwise.
+    private fun restoreHeld(saved: Bundle?) {
+        // BundleCompat: the typed getters of Android 13 itself are broken.
+        val results = saved?.let { BundleCompat.getParcelableArrayList(it, HELD_KEY, Bundle::class.java) } ?: return
+        for (result in results) {
+            if (hold(result)) continue
+            held += result
+            deliver(result)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (held.isNotEmpty()) outState.putParcelableArrayList(HELD_KEY, ArrayList(held))
+    }
+
+    private companion object {
+        const val HELD_KEY = "applock.held"
+        const val HELD_REQUEST = "request"
+        const val HELD_RESULT = "result"
+        const val HELD_DATA = "data"
+    }
+}
+
+/// The app under its lock (android/applock), in the app's words. Locked,
+/// a fresh start shows the lock at once, over the sky: what the app opens
+/// meanwhile (a dialog of a terminal a notification opened) stays under it.
+@Composable
+private fun Locked(content: @Composable () -> Unit) {
+    AppLanguage.tag
+    AppLockGate(
+        texts = AppLockTexts(locked = tr("lock.locked"), unlock = tr("lock.unlock"), prompt = tr("lock.reason")),
+        content = content,
+    )
+}
+
+/// The threads of every host, and over them a host's terminal, the hosts
+/// or the settings, as iOS's navigation stack pushes them.
+@Composable
+private fun Root(store: HostStore, debuggable: Boolean) {
+    // Reading the tag here relabels the screens with the rest of the app.
+    AppLanguage.tag
+    // Leaving the app (Home, another app) with the setting off drops
+    // every connection; coming back redials them.
+    val lifecycle = androidx.compose.ui.platform.LocalLifecycleOwner.current.lifecycle
+    androidx.compose.runtime.DisposableEffect(lifecycle) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> Sessions.enteredBackground()
+                androidx.lifecycle.Lifecycle.Event.ON_START -> Sessions.enteredForeground()
+                else -> {}
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    // The notification that keeps connections up while the app is away
+    // (ConnectionService) is asked leave to show once, when the first one
+    // comes up. Refused, the service keeps them all the same, unseen.
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val askNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    val anyUp = Sessions.all.any { it.connection.startsWith("pane ") }
+    LaunchedEffect(anyUp) {
+        val settings = AppSettings.get(context)
+        if (anyUp && settings.keepSessionInBackground && !settings.notificationsAsked &&
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            settings.notificationsAsked = true
+            askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+    var page by remember { mutableStateOf(Page.THREADS) }
+    var open by remember { mutableStateOf<Host?>(null) }
+    // A terminal the sidebar brought from another host's comes with it out.
+    var openPanel by remember { mutableStateOf(false) }
+    // A notification's agent is on a host: its terminal opens, wherever the
+    // app was. A host since removed leaves the link with nowhere to go.
+    val link = AgentLinks.pending
+    LaunchedEffect(link) {
+        val wanted = link ?: return@LaunchedEffect
+        val host = store.hosts.firstOrNull { it.id == wanted.hostId }
+        if (host == null) {
+            AgentLinks.pending = null
+        } else if (open?.id != host.id) {
+            open = host
+            openPanel = false
+        }
+    }
+    // The host whose own page is up on the hosts' screen: kept here, so the
+    // way back from its terminal comes back to it, as iOS's stack does.
+    var hostPage by remember { mutableStateOf<String?>(null) }
+    val route = open?.let { Route.OnTerminal(it, openPanel) } ?: Route.OnPage(page)
+
+    // A page pushed slides in over the one it leaves, as iOS's stack does.
+    AnimatedContent(
+        targetState = route,
+        transitionSpec = {
+            // One host's terminal for another's (the sidebar went there):
+            // a cross-fade, not a page pushed.
+            if (targetState is Route.OnTerminal && initialState is Route.OnTerminal) {
+                androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(240)) togetherWith
+                    androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(200))
+            } else {
+                pushTransition(targetState.depth > initialState.depth)
+            }
+        },
+        contentKey = { it.key },
+        label = "pages",
+    ) { shown ->
+        when (shown) {
+            // Another host's, from the sidebar: the terminal is swapped
+            // for it in place; back from it is back to Threads.
+            is Route.OnTerminal -> TerminalScreen(
+                shown.host,
+                store,
+                panelOut = shown.panel,
+                onHost = { to, panel ->
+                    open = to
+                    openPanel = panel
+                    page = Page.THREADS
+                    hostPage = null
+                },
+            ) { open = null; openPanel = false }
+            is Route.OnPage -> {
+                SystemBars(dark = isSystemInDarkTheme())
+                when (shown.page) {
+                    Page.THREADS -> ThreadsHome(
+                        store = store,
+                        onOpen = { open = it; openPanel = false },
+                        onHosts = { page = Page.HOSTS },
+                        onSettings = { page = Page.SETTINGS },
+                    )
+                    Page.HOSTS -> {
+                        BackHandler { page = Page.THREADS; hostPage = null }
+                        HostsScreen(
+                            store,
+                            showProbe = false,
+                            onBack = { page = Page.THREADS; hostPage = null },
+                            hostPage = hostPage,
+                            onHostPage = { hostPage = it },
+                        ) { open = it; openPanel = false }
+                    }
+                    Page.SETTINGS -> {
+                        BackHandler { page = Page.THREADS }
+                        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                            SettingsScreen(model = null, showLog = null, onDone = { page = Page.THREADS })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Where the app is: a page of its own, or a host's terminal over it.
+/// Equal by value, so a recomposition is not a move; `key` says which
+/// screen it is, so a host edited in place is not one either.
+private sealed class Route {
+    abstract val depth: Int
+    abstract val key: String
+
+    data class OnPage(val page: Page) : Route() {
+        override val depth get() = if (page == Page.THREADS) 0 else 1
+        override val key get() = page.name
+    }
+
+    data class OnTerminal(val host: Host, val panel: Boolean = false) : Route() {
+        override val depth get() = 2
+        override val key get() = "terminal:" + host.id
+    }
+}
+
+internal enum class Page { THREADS, HOSTS, SETTINGS }

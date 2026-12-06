@@ -1,0 +1,75 @@
+[package]
+name = "wezterm-mux-server"
+version = "0.1.0"
+authors = ["Wez Furlong <wez@wezfurlong.org>"]
+edition = "2018"
+resolver = "2"
+publish = false
+autobins = false
+
+# The crate keeps its upstream name so patches still merge; only the produced
+# executable is branded.
+[[bin]]
+name = "thinkterm-mux-server"
+path = "src/main.rs"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[features]
+default = ["tailnet"]
+# Joining a tailnet with no Tailscale app installed (thinkterm-tailnet): the
+# server keeps `thinkterm-tailnet` running, which holds the machine's node in
+# a process of its own (see thinkterm-tailnet-node).
+tailnet = ["dep:thinkterm-tailnet", "dep:thinkterm-wireguard"]
+# OpenSSL built in rather than the host's: the Linux server made for hosts
+# whose own is 1.1 (see install.sh). Cargo unifies features, so everything
+# built alongside this server in one `cargo build` gets the same OpenSSL.
+vendored-openssl = ["openssl/vendored"]
+
+[dependencies]
+thinkterm-tailnet = { workspace = true, optional = true }
+# WireGuard tunnels, held by the same thinkterm-tailnet.
+thinkterm-wireguard = { workspace = true, optional = true }
+thinkterm-import-herdr.workspace = true
+thinkterm-import.workspace = true
+anyhow.workspace = true
+async_ossl.workspace = true
+clap.workspace = true
+config.workspace = true
+env-bootstrap.workspace = true
+libc.workspace = true
+hdrhistogram.workspace = true
+log.workspace = true
+metrics.workspace = true
+mux.workspace = true
+mlua.workspace = true
+openssl.workspace = true
+portable-pty = { workspace=true, features = ["serde_support"]}
+promise.workspace = true
+signal-hook.workspace = true
+smol.workspace = true
+umask.workspace = true
+wezterm-blob-leases = {workspace=true, features=["simple_tempdir"]}
+wezterm-mux-server-impl.workspace = true
+wezterm-gui-subcommands.workspace = true
+wezterm-term.workspace = true
+
+[target."cfg(windows)".dependencies]
+winapi = { workspace=true, features = [
+    "consoleapi",
+    "handleapi",
+    "libloaderapi",
+    "minwinbase",
+    "minwindef",
+    "namedpipeapi",
+    "processenv",
+    "processthreadsapi",
+    "winbase",
+    "winerror",
+    "winnt",
+    "winuser",
+]}
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource.workspace = true
+cc.workspace = true

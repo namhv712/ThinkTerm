@@ -1,0 +1,23 @@
+[package]
+name = "thinkterm-update"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+config.workspace = true
+http_req.workspace = true
+log.workspace = true
+semver.workspace = true
+sha2.workspace = true
+hex.workspace = true
+humantime.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tempfile.workspace = true
+ssh-key = { version = "=0.7.0-rc.11", default-features = false, features = ["std", "ed25519"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+plist.workspace = true
+libc.workspace = true

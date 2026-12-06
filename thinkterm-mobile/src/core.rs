@@ -1,0 +1,4218 @@
+//! The core thread: owns the wgpu device, the surface the shell lends it,
+//! the link to the server and the App -- the same App the browser runs,
+//! over the phone's [`MobilePlatform`] and [`SshLink`].
+//!
+//! The shape is the one the plan fixes: device and pipeline outlive any
+//! surface; the surface is optional and carries a generation; drawing is a
+//! request the shell fulfils from its display callback; content changes
+//! only *ask* for a frame. The thread drives a `LocalPool` for the App's
+//! futures and fires the App's timers itself. Nothing here waits on the
+//! shell.
+
+use crate::icons;
+use crate::link::SshLink;
+use crate::painter::{GlyphPainter, GlyphSeams};
+use crate::platform::MobilePlatform;
+use crate::ssh::{Net, SshParams};
+use crate::{Notify, Published, ViewSet};
+use anyhow::{anyhow, Context, Result};
+use futures::executor::LocalPool;
+use futures::task::LocalSpawnExt;
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use thinkterm_font_core::FontShaper as _;
+use thinkterm_font_web::{Face, FontSet};
+use thinkterm_agent_chat::view::{Chat as ChatModel, PendingSends, ViewChange};
+use thinkterm_agent_chat::{Choice as ChatChoice, Op as ChatOp};
+use thinkterm_render::pipeline::GpuTexture;
+use thinkterm_web::app::{build_session, grid_for, App, PaneCell, Setup};
+use thinkterm_web::attach::{attach, Attached, ProtocolMismatch};
+use thinkterm_web::glyphs::GlyphCache;
+use thinkterm_web::gpu::Gpu;
+use thinkterm_web::host::AppHost;
+use thinkterm_web::keymap::{map_key, DomKey};
+use thinkterm_web::platform::{Link, Platform, PointerInput, WheelDelta, WheelInput};
+use wezterm_term::KeyModifiers;
+
+pub type MobileApp = App<MobilePlatform, SshLink>;
+
+/// Each core owns its surface and device. Initialize the shared backend only
+/// when a renderer is needed and keep its native driver loaded across core lifetimes.
+fn gpu_instance() -> &'static wgpu::Instance {
+    static INSTANCE: std::sync::LazyLock<wgpu::Instance> = std::sync::LazyLock::new(|| {
+        wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            #[cfg(target_vendor = "apple")]
+            backends: wgpu::Backends::METAL,
+            #[cfg(not(target_vendor = "apple"))]
+            backends: wgpu::Backends::PRIMARY,
+            ..Default::default()
+        })
+    });
+    &INSTANCE
+}
+
+/// The views are made again at most this often: a burst of output is
+/// one publication per frame, not one per change.
+const VIEWS_EVERY: Duration = Duration::from_millis(16);
+const MOBILE_ATLAS_SIDE: u32 = 1024;
+const TERMINAL_LAYOUT_EVERY: Duration = Duration::from_secs(5);
+const LIST_LAYOUT_EVERY: Duration = Duration::from_secs(30);
+/// A dial that failed before its connection was up is made again by
+/// itself: first after this long, the wait doubling to `REDIAL_MOST`, for
+/// `REDIAL_TRIES` tries (some minutes); then once the phone comes back to
+/// the app or its network changes (`Cmd::CheckConnection`), or a tap.
+const REDIAL_FIRST: Duration = Duration::from_secs(1);
+const REDIAL_MOST: Duration = Duration::from_secs(15);
+const REDIAL_TRIES: u32 = 20;
+
+/// The chat's view is made again at most this often from what its bridge
+/// sends: words written as they come are a few refreshes a second, and
+/// the lines of a chat opening one. Each is the whole chat, made here and
+/// read again by the app, so the phone pays for every one by the length
+/// of the chat: at 60 ms it was a good part of what kept a phone warm
+/// while an agent wrote. The apps' line-by-line reveal smooths the steps.
+const CHAT_EVERY: Duration = Duration::from_millis(150);
+
+/// A chat's channel that ended by itself (its connection still up) is
+/// opened again: first after this long, the wait doubling to the most, for
+/// so many tries (a few minutes); then the chat says it was cut off, and a
+/// tap opens it again.
+const CHAT_REDIAL_FIRST: Duration = Duration::from_secs(1);
+const CHAT_REDIAL_MOST: Duration = Duration::from_secs(15);
+const CHAT_REDIAL_TRIES: u32 = 12;
+/// A channel that was open this long had worked: its end starts the waits
+/// over.
+const CHAT_STEADY: Duration = Duration::from_secs(30);
+
+/// Chats left are kept this long, and so many at most: one opened again
+/// shows what it held at once, until its bridge has sent it anew.
+const CHAT_KEPT_FOR: Duration = Duration::from_secs(30 * 60);
+const CHATS_KEPT: usize = 4;
+/// A chat left keeps its channel open this long, so many at most: opened
+/// again in that time, it is there at once, with no bridge to start anew.
+/// Then the channel closes, and the host's bridge with it.
+const CHANNEL_KEPT_FOR: Duration = Duration::from_secs(10 * 60);
+const CHANNELS_KEPT: usize = 4;
+
+pub struct ConnectParams {
+    pub ssh: SshParams,
+    pub font_paths: Vec<String>,
+    pub size_pt: f64,
+    pub device_id: String,
+}
+
+pub enum Cmd {
+    Attach {
+        layer: usize,
+        width: u32,
+        height: u32,
+        scale: f64,
+        reply: Sender<u64>,
+    },
+    Resize {
+        generation: u64,
+        width: u32,
+        height: u32,
+        scale: f64,
+    },
+    Detach {
+        generation: u64,
+        reply: Sender<()>,
+    },
+    Render,
+    SetTerminalCovered(bool),
+    Animate(bool),
+    Stats {
+        reply: Sender<String>,
+    },
+    Shutdown,
+    Connect {
+        params: ConnectParams,
+        painter: Box<dyn GlyphPainter>,
+    },
+    Disconnect,
+    /// From the network thread; `serial` names the link it belongs to,
+    /// so a retiring thread's last words never reach its successor, and
+    /// `dial` the link's dial, so neither do they reach that link's next.
+    Net { serial: u64, dial: u64, net: Net },
+    /// The first dial finished.
+    Dialed { serial: u64, outcome: Result<(), String> },
+    /// The attach handshake finished.
+    Attached { serial: u64, outcome: Result<Attached, String> },
+    Key {
+        name: String,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+    },
+    Text(String),
+    Paste(String),
+    Scroll(i32),
+    Composing(bool),
+    View {
+        name: String,
+        reply: Sender<String>,
+    },
+    /// Upload `id` is begun: its path goes into the pane focused now.
+    UploadFor(u64),
+    /// A file of this device's for the host's uploads folder; how it
+    /// goes is kept in `Published::uploads` under `id`.
+    Upload {
+        id: u64,
+        name: String,
+        path: String,
+    },
+    CancelUpload(u64),
+    /// An upload whose path goes elsewhere (a chat) than into a pane.
+    UploadUnpasted(u64),
+    /// `Core::check_connection`.
+    CheckConnection,
+    /// `Core::forget_host_key`.
+    ForgetHostKey,
+    /// `Core::forget_jump_host_key`.
+    ForgetJumpHostKey,
+    /// Upload `id` is done: its path goes into the pane it was started
+    /// from, if that one is still on show.
+    PasteUpload {
+        id: u64,
+        text: String,
+    },
+    ChromeClick {
+        action: String,
+        pane: Option<u32>,
+        tab: Option<u32>,
+    },
+    SideClick {
+        kind: String,
+        id: Option<String>,
+        flag: Option<bool>,
+    },
+    SideKey {
+        key: String,
+        value: String,
+    },
+    ContextMenu {
+        kind: String,
+        id: String,
+        reply: Sender<String>,
+    },
+    MenuAction {
+        id: String,
+        reply: Sender<String>,
+    },
+    SetSpace(String),
+    /// `Core::move_row`.
+    MoveRow {
+        kind: String,
+        id: String,
+        before: Option<String>,
+    },
+    TakeOver,
+    /// Open or fold an agent's sub-task list in the Agents panel.
+    AgentToggleSubtasks(u32),
+    Pointer {
+        kind: String,
+        x: f64,
+        y: f64,
+    },
+    /// A mouse's, which hovers, has buttons of its own and modifiers held.
+    Mouse {
+        kind: String,
+        x: f64,
+        y: f64,
+        button: u8,
+        held: bool,
+        mods: KeyModifiers,
+    },
+    Wheel {
+        x: f64,
+        y: f64,
+        lines: f64,
+    },
+    WheelPx {
+        x: f64,
+        y: f64,
+        px: f64,
+    },
+    StepFont(f64),
+    ScreenText {
+        reply: Sender<String>,
+    },
+    MouseGrabbedAt {
+        x: f64,
+        y: f64,
+        reply: Sender<bool>,
+    },
+    FocusedPane {
+        reply: Sender<Option<u32>>,
+    },
+    SetSelection {
+        anchor: (usize, usize),
+        head: (usize, usize),
+    },
+    ClearSelection,
+    Preview {
+        pane: usize,
+        rows: usize,
+    },
+    ScreenPreview {
+        pane: usize,
+    },
+    SelectedText {
+        reply: Sender<Option<String>>,
+    },
+    SetSetting {
+        key: String,
+        value: String,
+    },
+    SetPalette(Option<String>),
+    /// `Core::set_fallback_palette`.
+    SetFallbackPalette {
+        scheme: Option<String>,
+        unchosen: Option<String>,
+    },
+    SetShown(bool),
+    /// The shell shows one pane of a tab at a time, or the split whole.
+    OnePane(bool),
+    /// The shell read `Core::views` for the first time.
+    ViewsRead,
+    WantScreen(bool),
+    /// The shell shows the views though the terminal is off screen: a list
+    /// of this host's threads among other hosts'.
+    ListViews(bool, Option<(u32, u32, f64)>),
+    MemoryWarning,
+    /// The shell groups projects by git repository: the App asks the
+    /// server for them (`App::set_wants_repos`).
+    WantRepos(bool),
+    TextBetween {
+        anchor: (usize, usize),
+        head: (usize, usize),
+        reply: Sender<Option<String>>,
+    },
+    /// The chat with the agent in a pane (`Core::chat_*`).
+    Chat(ChatCmd),
+    /// The conversation the shell was showing when the person acted.
+    ChatAction(Option<String>, ChatCmd),
+    ChatSubmit { request: String, binding: String, text: String, attachments: Vec<thinkterm_agent_chat::Attachment> },
+}
+
+/// What the shell asks of the chat on show.
+pub enum ChatCmd {
+    /// Show the chat with `agent` (its detection id) in `pane`, closing
+    /// one shown before.
+    Open { pane: u32, agent: String, subscription: Option<u64> },
+    Snapshot(u64),
+    Close,
+    /// What to say, and the files sent with it (put on the host first).
+    Send {
+        text: String,
+        attachments: Vec<thinkterm_agent_chat::Attachment>,
+    },
+    /// Talk to another model, or think harder or less.
+    SetModel { model: String, effort: Option<String> },
+    /// `answers`: a question's picks, one entry each (several joined by ", ").
+    Answer {
+        ask: String,
+        choice: String,
+        answers: Vec<String>,
+        selections: Vec<Vec<String>>,
+    },
+    Interrupt,
+    Older,
+    Install,
+    /// Have the agent take its extension in (`Op::Reload`).
+    Load,
+    /// Open its channel again, after it ended.
+    Retry,
+    /// Send again what was said as this row's id and did not go.
+    Resend(String),
+    /// Open or fold a row.
+    Toggle(String),
+    /// Show the file at `path`, as the conversation named it: its text or
+    /// picture comes as "chat_file".
+    OpenFile(String),
+}
+
+/// The chat on show: the pane it is with, the opening of its channel
+/// whose lines count, and what its bridge said.
+struct ChatSession {
+    pane: u32,
+    server: Option<String>,
+    /// The agent as the shell named it at the opening.
+    agent: String,
+    generation: u64,
+    /// When its channel was last opened.
+    since: Instant,
+    model: ChatModel,
+    subscription: Option<u64>,
+    revision: u64,
+    touch_pending: bool,
+}
+
+#[derive(serde::Serialize)]
+struct ChatPublication<T> {
+    subscription: u64,
+    revision: u64,
+    value: T,
+}
+
+/// A chat left, kept a while (`CHAT_KEPT_FOR`): opened again, what it held
+/// is on show at once -- and, while its channel is still open (`channel`),
+/// as it is now, with nothing to open again.
+struct KeptChat {
+    pane: u32,
+    agent: String,
+    /// The server it is of (`App::server_id`): a pane of the same number
+    /// on another (or on one started anew) is another agent.
+    server: Option<String>,
+    left: Instant,
+    model: ChatModel,
+    /// The opening whose channel is still open, its lines still taken in;
+    /// and when it was opened.
+    channel: Option<(u64, Instant)>,
+}
+
+/// The surface currently lent, if any.
+struct Target {
+    generation: u64,
+    /// The shell's native layer or window, kept so the GPU state can be
+    /// remade on it without a fresh attach.
+    layer: usize,
+    width: u32,
+    height: u32,
+    scale: f64,
+}
+
+#[derive(Default)]
+struct Stats {
+    attaches: u64,
+    detaches: u64,
+    resizes: u64,
+    frames: u64,
+    frames_requested: u64,
+    errors: u64,
+    last_error: String,
+    last_frame_us: u128,
+    generation: u64,
+    phase: u64,
+    width: u32,
+    height: u32,
+    scale: f64,
+    bytes_in: u64,
+    inputs_sent: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Conn {
+    Idle,
+    Connecting,
+    Attaching,
+    Ready,
+    Disconnected(String),
+}
+
+struct State {
+    cmd_tx: Sender<Cmd>,
+    /// Screen geometry for a host listed before its terminal is opened.
+    list_viewport: Option<(u32, u32, f64)>,
+    /// The GPU state until the App takes it over.
+    gpu: Option<Gpu>,
+    /// A hidden renderer has submitted its last uploads and awaits completion.
+    gpu_poll_at: Option<Instant>,
+    app: Option<Rc<MobileApp>>,
+    /// The App's connection was down when last told (`report_link`).
+    link_down: bool,
+    /// The other address of the host's the connection went through, as
+    /// last told the shell (`set_via`).
+    via: Option<String>,
+    target: Option<Target>,
+    next_generation: u64,
+    /// One per link made; a network event from an older one is dropped.
+    link_serial: u64,
+    /// A handshake is on the wire: a surface that comes and goes
+    /// meanwhile must not start a second one over the same lease.
+    attaching: bool,
+    animating: bool,
+    stats: Stats,
+    notify: Arc<dyn Notify>,
+    pool: LocalPool,
+    platform: Rc<MobilePlatform>,
+    link: Option<SshLink>,
+    fonts: Option<Rc<FontSet>>,
+    glyph_platform: Option<thinkterm_web::raster::Platform>,
+    size_pt: f64,
+    device_id: String,
+    conn: Conn,
+    status: String,
+    composing: bool,
+    /// The pane each upload under way was started from, where its path is
+    /// pasted once it lands, and the server it is on (`App::server_id`
+    /// then): a pane id is another terminal's once the server has started
+    /// anew, which a reconnect of the App's own can meet. An entry goes
+    /// when its upload ends.
+    upload_panes: std::collections::HashMap<u64, (thinkterm_proto::PaneId, Option<String>)>,
+    /// The host each upload begun was begun on (`icons_host` then): one
+    /// whose host has changed by the time its file is ready -- edited and
+    /// connected to again -- is not sent to the new one.
+    upload_hosts: std::collections::HashMap<u64, Option<(String, u16, String)>>,
+    /// The tab the App before zoomed for want of room, and the server it
+    /// is on: handed to the next App on that server, which puts it back
+    /// when it leaves it (`App::one_pane_zoomed`).
+    one_pane_zoomed: Option<(String, (thinkterm_proto::TabId, thinkterm_proto::PaneId))>,
+    /// The scheme the server last said was its own, and which server:
+    /// what the next App on that server draws with until it says it again
+    /// (`App::assume_server_palette`).
+    server_palette: Option<(String, wezterm_term::color::ColorPalette)>,
+    observed_runs: Option<thinkterm_web::tree::ObservedRuns>,
+    /// The shell's preferences, applied to each App as it is made.
+    settings: Vec<(String, String)>,
+    /// The chosen scheme's colours as JSON, applied to every App made.
+    palette: Option<String>,
+    /// The scheme for a host that chose none, and the one such a host's
+    /// palette may be besides the built-in (`Cmd::SetFallbackPalette`),
+    /// as JSON; applied to every App made.
+    fallback: Option<(String, Option<String>)>,
+    /// A scheme was chosen while the terminal was off screen or the link
+    /// down, when the App tells the server nothing of it: told when it is
+    /// shown again over a link that is up (`tell_palette`).
+    palette_untold: bool,
+    /// Where the views and rows go for the shell to read (`Core::views`).
+    published: Arc<Mutex<Published>>,
+    /// The shell reads the views there; until it does, none are made.
+    views_read: Arc<AtomicBool>,
+    /// Something the views show changed since they were last made.
+    views_dirty: Rc<Cell<bool>>,
+    /// The chat on show, if any (`Cmd::Chat`).
+    chat: Option<ChatSession>,
+    /// Openings of a chat's channel so far: each is numbered, and only the
+    /// latest one's lines count.
+    chat_openings: u64,
+    pending_submission: Option<String>,
+    /// Chats left a while ago, newest last.
+    chats_kept: Vec<KeptChat>,
+    /// User-owned rows survive transcript expiry, capacity eviction and memory warnings.
+    pending_sends: std::collections::HashMap<(Option<String>, u32, String), PendingSends>,
+    /// The chat's channel ended by itself: when it is opened again, how
+    /// long the wait after that, and how many tries were made.
+    chat_redial_at: Option<Instant>,
+    chat_redial_wait: Duration,
+    chat_redial_tries: u32,
+    /// Where the last connect went, for a failed dial to be made again.
+    ssh: Option<SshParams>,
+    /// A failed dial is made again by itself: from a connect until a
+    /// disconnect asked for.
+    redialing: bool,
+    /// When it is, and how long the wait after it, and how many were made.
+    redial_at: Option<Instant>,
+    /// The last dial failed in a way that fails again (the login refused,
+    /// the host's key changed): not made again until a connect, whatever
+    /// the network does.
+    redial_lasting: bool,
+    redial_wait: Duration,
+    redial_tries: u32,
+    /// The bridge said something the chat on show has not been sent yet.
+    chat_owed: Option<ViewChange>,
+    chat_made: Instant,
+    /// The panes whose agent waits on the person, as last told the shell
+    /// (`report_agents`).
+    agents_waiting: std::collections::HashSet<u32>,
+    /// The server those panes are of (`App::server_id`): another's, or one
+    /// started anew, has panes of the same numbers that are other agents.
+    agents_server: Option<String>,
+    /// The App's views changed since the agents were last looked at.
+    agents_dirty: Rc<Cell<bool>>,
+    /// The shell's text input reads the rows: keep them current.
+    screen_wanted: bool,
+    terminal_covered: bool,
+    /// The views are on show without the terminal (`Cmd::ListViews`): they
+    /// are made off screen too.
+    views_listed: bool,
+    layout_polled: Instant,
+    /// The shell groups projects by repository (`Cmd::WantRepos`); every
+    /// App of this connection is told.
+    repos_wanted: bool,
+    /// The tab icon cards on show, shared with the shell's thread, which
+    /// draws them: the built-in ones, then the host's (`Net::TabIcons`).
+    icons: Arc<icons::Shown>,
+    /// The host (address, port, user) whose cards those are.
+    icons_host: Option<(String, u16, String)>,
+    /// A frame was painted since: the rows may have changed.
+    screen_dirty: bool,
+    /// The shell just asked for the rows: the next made go out as new.
+    screen_fresh: bool,
+    views_made: Instant,
+}
+
+/// The core is a Rust thread, so UIKit does not drain autoreleased Metal
+/// and Objective-C temporaries for it between frames.
+pub(crate) fn with_autorelease_pool<T>(work: impl FnOnce() -> T) -> T {
+    #[cfg(target_vendor = "apple")]
+    {
+        objc2::rc::autoreleasepool(|_| work())
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        work()
+    }
+}
+
+pub fn run(
+    cmd_tx: Sender<Cmd>,
+    rx: Receiver<Cmd>,
+    notify: Box<dyn Notify>,
+    published: Arc<Mutex<Published>>,
+    views_read: Arc<AtomicBool>,
+    icons: Arc<icons::Shown>,
+) {
+    let mut state = State::new(cmd_tx, notify, published, views_read, icons);
+    state.notify.on_log("core thread up".into());
+    state.set_status("idle");
+
+    loop {
+        let event = rx.recv_timeout(state.wait(Instant::now()));
+        if matches!(event, Ok(Cmd::Shutdown) | Err(RecvTimeoutError::Disconnected)) {
+            break;
+        }
+        with_autorelease_pool(|| {
+            if let Ok(cmd) = event {
+                state.handle(cmd);
+            } else if state.app.is_none() && state.animating {
+                state.stats.phase = state.stats.phase.wrapping_add(1);
+                state.request_frame();
+            }
+            state.pool.run_until_stalled();
+            state.platform.fire_due();
+            state.poll_idle_gpu();
+            state.poll_layout_if_due();
+            state.pool.run_until_stalled();
+            state.report_link();
+            state.report_agents();
+            state.publish_chat_owed();
+            state.redial_if_due();
+            state.chat_redial_if_due();
+            state.expire_kept_chats();
+            state.publish_views();
+        });
+    }
+    state.disconnect();
+    state.notify.on_log("core thread down".into());
+}
+
+impl State {
+    fn new(
+        cmd_tx: Sender<Cmd>,
+        notify: Box<dyn Notify>,
+        published: Arc<Mutex<Published>>,
+        views_read: Arc<AtomicBool>,
+        icons: Arc<icons::Shown>,
+    ) -> Self {
+        let pool = LocalPool::new();
+        let notify: Arc<dyn Notify> = Arc::from(notify);
+        let platform = Rc::new(MobilePlatform::new(pool.spawner(), Arc::clone(&notify)));
+        Self {
+            cmd_tx,
+            list_viewport: None,
+            gpu: None,
+            gpu_poll_at: None,
+            app: None,
+            link_down: false,
+            via: None,
+            target: None,
+            next_generation: 1,
+            link_serial: 0,
+            attaching: false,
+            animating: false,
+            stats: Stats::default(),
+            notify,
+            pool,
+            platform,
+            link: None,
+            fonts: None,
+            glyph_platform: None,
+            size_pt: 11.0,
+            device_id: String::new(),
+            conn: Conn::Idle,
+            status: String::new(),
+            composing: false,
+            upload_panes: Default::default(),
+            upload_hosts: Default::default(),
+            one_pane_zoomed: None,
+            server_palette: None,
+            observed_runs: None,
+            settings: Vec::new(),
+            palette: None,
+            fallback: None,
+            palette_untold: false,
+            published,
+            views_read,
+            views_dirty: Rc::new(Cell::new(true)),
+            chat: None,
+            chat_openings: 0,
+            pending_submission: None,
+            chats_kept: Vec::new(),
+            pending_sends: Default::default(),
+            chat_redial_at: None,
+            chat_redial_wait: CHAT_REDIAL_FIRST,
+            chat_redial_tries: 0,
+            chat_owed: None,
+            chat_made: Instant::now(),
+            ssh: None,
+            redialing: false,
+            redial_at: None,
+            redial_lasting: false,
+            redial_wait: REDIAL_FIRST,
+            redial_tries: 0,
+            agents_waiting: Default::default(),
+            agents_server: None,
+            agents_dirty: Rc::new(Cell::new(false)),
+            screen_wanted: false,
+            terminal_covered: false,
+            views_listed: false,
+            layout_polled: Instant::now(),
+            repos_wanted: false,
+            icons,
+            icons_host: None,
+            screen_dirty: false,
+            screen_fresh: false,
+            views_made: Instant::now(),
+        }
+    }
+
+    /// How long the loop may sleep: until a timer is due, a frame of the
+    /// idle drawing, or the views owed, which are owed only on show (off
+    /// screen they wait, `publish_views`, and the loop with them).
+    fn wait(&self, now: Instant) -> Duration {
+        let mut wait = Duration::from_secs(3600);
+        if self.animating && self.target.is_some() && self.app.is_none() {
+            wait = Duration::from_millis(100);
+        }
+        if let Some(due) = self.platform.next_deadline() {
+            wait = wait.min(due.saturating_duration_since(now));
+        }
+        if let Some(due) = self.gpu_poll_at {
+            wait = wait.min(due.saturating_duration_since(now));
+        }
+        if let Some(due) = self.next_layout_poll() {
+            wait = wait.min(due.saturating_duration_since(now));
+        }
+        for kept in &self.chats_kept {
+            let ttl = if kept.channel.is_some() { CHANNEL_KEPT_FOR } else { CHAT_KEPT_FOR };
+            wait = wait.min((kept.left + ttl).saturating_duration_since(now));
+        }
+        if self.chat_owed.is_some() {
+            wait = wait.min((self.chat_made + CHAT_EVERY).saturating_duration_since(now));
+        }
+        if let Some(at) = self.redial_at {
+            wait = wait.min(at.saturating_duration_since(now));
+        }
+        if let Some(at) = self.chat_redial_at {
+            wait = wait.min(at.saturating_duration_since(now));
+        }
+        let owed = self.views_dirty.get() || (self.screen_dirty && self.screen_wanted);
+        if owed && (self.platform.shown() || (self.views_listed && self.views_dirty.get())) {
+            wait = wait.min((self.views_made + VIEWS_EVERY).saturating_duration_since(now));
+        }
+        wait
+    }
+
+    /// Layout pushes are handled as they arrive. Poll for titles whose changes
+    /// the server does not push, less often when only the thread list is shown.
+    fn next_layout_poll(&self) -> Option<Instant> {
+        if self.conn != Conn::Ready || self.link_down {
+            return None;
+        }
+        let interval = if self.platform.shown() {
+            TERMINAL_LAYOUT_EVERY
+        } else if self.views_listed {
+            LIST_LAYOUT_EVERY
+        } else {
+            return None;
+        };
+        Some(self.layout_polled + interval)
+    }
+
+    fn poll_layout_if_due(&mut self) {
+        if self.next_layout_poll().is_some_and(|due| Instant::now() >= due) {
+            self.refresh_layout();
+        }
+    }
+
+    fn refresh_layout(&mut self) {
+        self.layout_polled = Instant::now();
+        if let Some(app) = &self.app {
+            app.refresh_layout();
+        }
+    }
+
+    /// Hand the shell what changed, at most once a frame: the views after
+    /// a change the App reported, the rows after a paint while they are
+    /// wanted. Everything is made before the lock, which the shell takes
+    /// every frame. Called between commands, never from inside the App,
+    /// whose state the views borrow.
+    fn publish_views(&mut self) {
+        if !self.platform.shown() && !self.views_listed {
+            // Nobody looks at a terminal off screen (the app in the back,
+            // another host's in front): what changed is made once it is
+            // back. A list of its threads is looked at, and kept current.
+            return;
+        }
+        let views_dirty = self.views_dirty.get();
+        if !self.screen_wanted || !self.platform.shown() {
+            // Rows nobody reads are not made at each paint.
+            self.screen_dirty = false;
+        }
+        if !views_dirty && !self.screen_dirty {
+            return;
+        }
+        let now = Instant::now();
+        if now < self.views_made + VIEWS_EVERY {
+            return;
+        }
+        self.views_dirty.set(false);
+        self.touch_loaded_chat();
+        self.screen_dirty = false;
+        self.views_made = now;
+        let views = (views_dirty && self.views_read.load(Ordering::Relaxed)).then(|| self.view_set());
+        // A change of view (another pane focused) changes the rows too.
+        let rows = (self.screen_wanted && self.platform.shown()).then(|| self.screen_json());
+        let fresh = std::mem::take(&mut self.screen_fresh);
+        let mut screen_changed = false;
+        if let Ok(mut published) = self.published.lock() {
+            if let Some(mut views) = views {
+                views.revision = published.views.revision + 1;
+                published.views = views;
+            }
+            if let Some(rows) = rows {
+                if fresh || rows != published.screen {
+                    published.screen = rows;
+                    published.screen_revision += 1;
+                    screen_changed = true;
+                }
+            }
+        }
+        // Either notification wakes the reader. Rows alone need no view reload.
+        if views_dirty {
+            self.notify.on_change();
+        } else if screen_changed {
+            self.notify.on_published("screen_changed".into(), String::new());
+        }
+    }
+
+    /// The App's connection went down -- redialing by itself, or left for
+    /// the user -- or came back: the shell hears at once, on screen or off
+    /// (`Notify::on_published`, "link"), where the views wait for the
+    /// screen. What keeps a phone's connections up while the app is away
+    /// goes by it (Android's `ConnectionService`).
+    fn report_link(&mut self) {
+        let down = self.app.as_ref().is_some_and(|app| !app.connected());
+        if down != self.link_down {
+            self.link_down = down;
+            // The reattach handshake retrieves the current layout itself.
+            self.layout_polled = Instant::now();
+            let said = if down { "down" } else { "up" };
+            self.notify.on_published("link".into(), said.into());
+            if !down && self.app.is_some() {
+                self.resume_chat();
+            }
+        }
+    }
+
+    /// An agent that has begun to wait on the person, and one that no
+    /// longer does: told the shell on screen or off (`Notify::on_published`,
+    /// "agent_waiting" and "agent_resumed"), for a notification while the
+    /// app is away (Android's).
+    fn report_agents(&mut self) {
+        let Some(app) = self.app.clone() else {
+            return;
+        };
+        // A new connection (a redial) knows of no agent until the host has
+        // told: none has stopped waiting, nor begun to, before that. What
+        // changed meanwhile is looked at once it has.
+        if !app.agents_known() {
+            return;
+        }
+        if !self.agents_dirty.replace(false) {
+            return;
+        }
+        if let Some(server) = app.server_id() {
+            if self.agents_server.as_ref() != Some(&server) {
+                self.forget_agents();
+                self.agents_server = Some(server);
+            }
+        }
+        let view = app.agents_view();
+        let mut waiting = std::collections::HashSet::new();
+        for row in &view.rows {
+            if row.state != "blocked" {
+                continue;
+            }
+            let pane = row.pane as u32;
+            waiting.insert(pane);
+            if self.agents_waiting.contains(&pane) {
+                continue;
+            }
+            let said: Vec<&str> = [row.kind.as_deref(), row.said.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .collect();
+            let detail = if said.is_empty() { row.title.clone() } else { said.join(" · ") };
+            let told = serde_json::json!({
+                "pane": pane,
+                "agent": row.agent_id,
+                "name": row.name,
+                "place": row.place,
+                "detail": detail,
+                "chat": row.chat,
+            });
+            self.notify.on_published("agent_waiting".into(), told.to_string());
+        }
+        for pane in self.agents_waiting.difference(&waiting) {
+            self.notify.on_published("agent_resumed".into(), pane.to_string());
+        }
+        self.agents_waiting = waiting;
+    }
+
+    /// Every agent told as waiting is told as no longer: its notification
+    /// goes.
+    fn forget_agents(&mut self) {
+        for pane in std::mem::take(&mut self.agents_waiting) {
+            self.notify.on_published("agent_resumed".into(), pane.to_string());
+        }
+    }
+
+    fn publish_submission(&self, request: &str, accepted: bool) {
+        let result = serde_json::json!({"request": request, "accepted": accepted});
+        self.notify.on_published("chat_submission".into(), result.to_string());
+    }
+
+    /// The host's answer to the submission waiting on it: taken or refused.
+    fn end_submission(&mut self, accepted: bool) {
+        if let Some(request) = self.pending_submission.take() {
+            self.publish_submission(&request, accepted);
+        }
+    }
+
+    /// The submission waiting on the host ends with no answer from it (the
+    /// chat closed or opened anew, its channel or the connection went, it
+    /// was bound anew): it went towards the host, and may have got there.
+    /// Not taken as far as the phone knows, so its words come back -- as
+    /// ones that may have been sent (`maybe_sent`), not to be sent twice
+    /// unawares.
+    fn end_submission_unanswered(&mut self) {
+        if let Some(request) = self.pending_submission.take() {
+            let result = serde_json::json!({"request": request, "accepted": false, "maybe_sent": true});
+            self.notify.on_published("chat_submission".into(), result.to_string());
+        }
+    }
+
+    fn chat_accepts(&self, binding: Option<&str>) -> bool {
+        self.chat.as_ref().is_some_and(|c| c.model.binding() == binding &&
+            (c.agent != "soul" || (binding.is_some_and(|id| !id.is_empty()) && c.model.connected())))
+    }
+
+    fn chat_submit(&mut self, request: String, binding: String, text: String, attachments: Vec<thinkterm_agent_chat::Attachment>) {
+        if !self.chat_accepts(Some(&binding)) || self.pending_submission.is_some() {
+            self.publish_submission(&request, false);
+            if let Some(chat) = self.chat.as_mut() {
+                chat.model.draft_kept();
+                self.publish_chat();
+            }
+            return;
+        }
+        let chat = self.chat.as_mut().expect("matching chat");
+        if attachments.is_empty() && !chat.model.may_send(&text) {
+            self.publish_submission(&request, false);
+            self.publish_chat();
+            return;
+        }
+        // Keep the editor's draft until the host confirms this exact request.
+        let row = chat.model.sending(&text, &attachments);
+        if self.chat_op_with_request(ChatOp::Send { text, attachments }, Some(&request)) {
+            self.pending_submission = Some(request);
+            self.chat.as_mut().unwrap().model.sent_as(row);
+        } else {
+            self.publish_submission(&request, false);
+            self.chat_ended(false, "chat channel closed before sending");
+        }
+        self.publish_chat();
+    }
+
+    fn chat_cmd(&mut self, cmd: ChatCmd) {
+        if matches!(cmd, ChatCmd::Open { .. } | ChatCmd::Close) { self.end_submission_unanswered(); }
+        match cmd {
+            ChatCmd::Open { pane, agent, subscription } => {
+                self.views_dirty.set(true);
+                if let Some(chat) = self.chat.take() {
+                    self.keep_chat(chat);
+                }
+                self.chat_redial_reset();
+                // One left a while ago shows what it held at once; with its
+                // channel still open it is as it is now, else its bridge
+                // sends it anew as a channel opens.
+                let server = self.chat_server();
+                match self.kept_chat(pane, &agent) {
+                    Some((model, Some((generation, since)))) => {
+                        self.chat = Some(ChatSession {
+                            pane,
+                            server,
+                            agent,
+                            generation,
+                            since,
+                            model,
+                            subscription,
+                            revision: 0,
+                            touch_pending: true,
+                        });
+                        self.chat_send_held();
+                    }
+                    kept => {
+                        let model = kept.map(|(model, _)| model).unwrap_or_else(|| ChatModel::new(pane, &agent));
+                        self.chat = Some(ChatSession {
+                            pane,
+                            server,
+                            agent,
+                            generation: 0,
+                            since: Instant::now(),
+                            model,
+                            subscription,
+                            revision: 0,
+                            touch_pending: true,
+                        });
+                        self.chat_connect();
+                    }
+                }
+                self.probe_for_chat();
+            }
+            ChatCmd::Snapshot(subscription) => {
+                if !self.chat.as_ref().is_some_and(|chat| chat.subscription == Some(subscription)) {
+                    return;
+                }
+            }
+            ChatCmd::Close => {
+                if let Some(app) = &self.app { app.set_chat_pane(None); }
+                self.views_dirty.set(true);
+                self.chat_owed = None;
+                if let Some(chat) = self.chat.take() {
+                    self.keep_chat(chat);
+                }
+                self.chat_redial_at = None;
+                return;
+            }
+            ChatCmd::Send { text, attachments } => {
+                // A command only the agent's terminal takes is said so here,
+                // rather than reach the model as words. Words sent with a
+                // picture or a file are for the model, whatever they begin
+                // with.
+                let refused = attachments.is_empty() && self.chat.as_mut().is_some_and(|chat| !chat.model.may_send(&text));
+                if !refused {
+                    self.chat_say(text, attachments);
+                }
+            }
+            ChatCmd::Resend(id) => {
+                if let Some((text, attachments)) = self.chat.as_mut().and_then(|chat| chat.model.resend(&id)) {
+                    self.chat_send_as(Some(id), text, attachments);
+                }
+            }
+            ChatCmd::SetModel { model, effort } => {
+                self.chat_op_or_end(ChatOp::SetModel { model, effort });
+            }
+            ChatCmd::Answer { ask, choice, answers, selections } => {
+                let choice = match choice.as_str() {
+                    "accept" => ChatChoice::Accept,
+                    "accept_for_session" => ChatChoice::AcceptForSession,
+                    _ => ChatChoice::Decline,
+                };
+                self.chat_op_or_end(ChatOp::Answer { ask, choice, answers, selections });
+            }
+            ChatCmd::Interrupt => {
+                self.chat_op_or_end(ChatOp::Interrupt);
+            }
+            ChatCmd::Older => {
+                let Some(chat) = self.chat.as_mut() else {
+                    return;
+                };
+                if !chat.model.has_more() {
+                    return;
+                }
+                chat.model.loading_older();
+                if !self.chat_op(ChatOp::Older) {
+                    if let Some(chat) = self.chat.as_mut() {
+                        chat.model.older_failed();
+                    }
+                }
+            }
+            ChatCmd::Load => {
+                if let Some(chat) = self.chat.as_mut() {
+                    chat.model.reload_sent();
+                }
+                self.chat_op_or_end(ChatOp::Reload);
+            }
+            ChatCmd::Install => {
+                self.chat_op(ChatOp::Install);
+            }
+            ChatCmd::Retry => {
+                self.chat_redial_reset();
+                self.chat_connect();
+                self.probe_for_chat();
+            }
+            ChatCmd::Toggle(row) => {
+                if let Some(chat) = self.chat.as_mut() {
+                    chat.model.toggle(&row);
+                }
+            }
+            ChatCmd::OpenFile(path) => {
+                self.chat_op(ChatOp::Open { path });
+            }
+        }
+        self.publish_chat();
+    }
+
+    /// Open the chat's channel on the connection, for the chat on show:
+    /// an opening of its own, which lines of any before do not count in.
+    fn chat_connect(&mut self) {
+        let back = self.coming_back();
+        let server = self.attached_chat_server();
+        if self.link.is_some() && server.is_none() {
+            // The SSH transport can be up before the mux handshake identifies the server.
+            if let Some(chat) = &mut self.chat { chat.model.lost(); }
+            return;
+        }
+        if let Some(server) = server.as_deref() {
+            if !self.bind_chat_server(server) { return; }
+        }
+        // A receipt on the previous channel cannot arrive on its replacement.
+        self.end_submission_unanswered();
+        let Some(chat) = self.chat.as_mut() else {
+            return;
+        };
+        // The channel of the opening before, if it is open still (a tap
+        // on Try again while it hangs), goes.
+        if chat.generation != 0 {
+            if let Some(link) = &self.link {
+                link.chat_close(chat.generation);
+            }
+        }
+        self.chat_openings += 1;
+        chat.generation = self.chat_openings;
+        chat.since = Instant::now();
+        chat.model.reconnecting();
+        let opened = self.link.as_ref().is_some_and(|link| link.chat_open(chat.pane, chat.generation));
+        if !opened {
+            // The next successful mux handshake opens it again.
+            if back {
+                chat.model.lost();
+            } else {
+                chat.model.ended(false, "not connected");
+            }
+        }
+    }
+
+    /// Pane numbers belong to one running mux. An SSH address can be edited or its mux restarted.
+    fn bind_chat_server(&mut self, server: &str) -> bool {
+        let Some(chat) = &mut self.chat else { return false };
+        if chat.server.as_deref().is_some_and(|prior| prior != server) {
+            let subscription = chat.subscription;
+            self.chat_cmd(ChatCmd::Close);
+            if let Some(subscription) = subscription {
+                self.notify.on_published("chat_closed".into(), subscription.to_string());
+            }
+            return false;
+        }
+        if chat.server.is_none() { chat.server = Some(server.to_owned()); }
+        true
+    }
+
+    fn resume_chat(&mut self) {
+        if self.chat.is_some() {
+            self.chat_redial_at = None;
+            self.chat_connect();
+            self.publish_chat();
+        }
+    }
+
+    /// Whether a connection that is down comes back by itself, where the
+    /// person lets it: the App's own redial, a dial made again after a
+    /// wait, or one on its way.
+    fn coming_back(&self) -> bool {
+        self.auto_reconnect()
+            && (self.app.is_some() || self.redial_at.is_some() || matches!(self.conn, Conn::Connecting | Conn::Attaching))
+    }
+
+    /// The chat's channel ended by itself (`missing`: the host's ThinkTerm
+    /// has no bridge). It is opened again after a wait, said as
+    /// reconnecting meanwhile -- unless its bridge said what is wrong,
+    /// which a new channel would only say again, or it was tried enough.
+    fn chat_ended(&mut self, missing: bool, reason: &str) {
+        self.end_submission_unanswered();
+        let Some(chat) = self.chat.as_mut() else {
+            return;
+        };
+        if chat.since.elapsed() >= CHAT_STEADY {
+            self.chat_redial_wait = CHAT_REDIAL_FIRST;
+            self.chat_redial_tries = 0;
+        }
+        if missing || chat.model.has_problem() || self.chat_redial_tries >= CHAT_REDIAL_TRIES {
+            chat.model.ended(missing, reason);
+            self.chat_redial_at = None;
+            return;
+        }
+        chat.model.lost();
+        self.chat_redial_tries += 1;
+        self.chat_redial_at = Some(Instant::now() + self.chat_redial_wait);
+        self.notify
+            .on_log(format!("chat: opening again in {} s: {reason}", self.chat_redial_wait.as_secs()));
+        self.chat_redial_wait = (self.chat_redial_wait * 2).min(CHAT_REDIAL_MOST);
+    }
+
+    /// The connection the chat's channel went over went: said as
+    /// reconnecting while the connection comes back by itself; the chat
+    /// opens after the mux handshake confirms its server.
+    fn chat_cut(&mut self, reason: &str) {
+        self.end_submission_unanswered();
+        self.chat_redial_at = None;
+        self.forget_kept_channels();
+        let back = self.auto_reconnect() && !self.redial_lasting;
+        if let Some(chat) = self.chat.as_mut() {
+            if back && !chat.model.has_problem() {
+                chat.model.lost();
+            } else {
+                chat.model.ended(false, reason);
+            }
+        }
+    }
+
+    /// The connection is not coming back by itself after all (the dial
+    /// failed for good, or was tried enough): a chat said as reconnecting
+    /// says it was cut off, and a tap tries again.
+    fn chat_off(&mut self, reason: &str) {
+        self.end_submission_unanswered();
+        self.chat_redial_at = None;
+        self.forget_kept_channels();
+        if let Some(chat) = self.chat.as_mut() {
+            chat.model.ended(false, reason);
+            self.publish_chat();
+        }
+    }
+
+    /// The chat's channel opened again once its wait is over: on the
+    /// connection if it is up, else with its return.
+    fn chat_redial_if_due(&mut self) {
+        if self.chat_redial_at.is_none_or(|at| Instant::now() < at) {
+            return;
+        }
+        self.chat_redial_at = None;
+        if self.chat.is_none() {
+            return;
+        }
+        self.chat_connect();
+        self.probe_for_chat();
+        self.publish_chat();
+    }
+
+    /// The waits start over: a chat opened anew, or a tap.
+    fn chat_redial_reset(&mut self) {
+        self.chat_redial_at = None;
+        self.chat_redial_wait = CHAT_REDIAL_FIRST;
+        self.chat_redial_tries = 0;
+    }
+
+    /// The server the chats are of: the App's, or with it gone (the
+    /// connection down) the one last heard from.
+    fn chat_server(&self) -> Option<String> {
+        self.attached_chat_server().or_else(|| self.agents_server.clone())
+    }
+
+    fn attached_chat_server(&self) -> Option<String> {
+        if self.app.as_ref().is_some_and(|app| !app.connected())
+            || (self.app.is_none() && matches!(self.conn, Conn::Connecting | Conn::Attaching)) {
+            return None;
+        }
+        self.link.as_ref().filter(|link| link.is_open())?.lease().server_id.clone()
+    }
+
+    /// Keep a chat left, for a while, in place of one kept for its pane --
+    /// its channel open too while the agent was connected to: opened again,
+    /// it is there at once. One still connecting is not kept going: a load
+    /// the bridge would make by itself is for a chat on show only.
+    fn keep_chat(&mut self, chat: ChatSession) {
+        // A Soul pane can /new or resume while its chat is closed. Revalidate
+        // the live binding before publishing any rows on the next open.
+        if chat.agent == "soul" {
+            if let Some(link) = &self.link {
+                link.chat_close(chat.generation);
+            }
+            return;
+        }
+        let now = Instant::now();
+        let live = chat.generation != 0 && chat.model.connected() && self.link.is_some();
+        if !live && chat.generation != 0 {
+            if let Some(link) = &self.link {
+                link.chat_close(chat.generation);
+            }
+        }
+        let gone: Vec<KeptChat> = self
+            .chats_kept
+            .extract_if(.., |kept| now.duration_since(kept.left) >= CHAT_KEPT_FOR || kept.pane == chat.pane)
+            .collect();
+        for kept in gone {
+            self.evict_chat(kept);
+        }
+        self.chats_kept.push(KeptChat {
+            pane: chat.pane,
+            agent: chat.agent,
+            server: chat.server.or_else(|| self.chat_server()),
+            left: now,
+            model: chat.model,
+            channel: live.then_some((chat.generation, chat.since)),
+        });
+        if self.chats_kept.len() > CHATS_KEPT {
+            let oldest = self.chats_kept.remove(0);
+            self.evict_chat(oldest);
+        }
+        // Only so many channels stay open: the oldest left closes first.
+        while self.chats_kept.iter().filter(|kept| kept.channel.is_some()).count() > CHANNELS_KEPT {
+            if let Some(kept) = self.chats_kept.iter_mut().find(|kept| kept.channel.is_some()) {
+                if let (Some((generation, _)), Some(link)) = (kept.channel.take(), &self.link) {
+                    link.chat_close(generation);
+                }
+            }
+        }
+    }
+
+    fn evict_chat(&mut self, kept: KeptChat) {
+        if let (Some((generation, _)), Some(link)) = (kept.channel, &self.link) {
+            link.chat_close(generation);
+        }
+        if let Some(pending) = kept.model.into_pending_sends() {
+            self.pending_sends.insert((kept.server, kept.pane, kept.agent), pending);
+        }
+    }
+
+    /// The chat of `pane` and `agent` on this server, kept since it was
+    /// left, if not too long ago; and its channel, if it is still open.
+    fn kept_chat(&mut self, pane: u32, agent: &str) -> Option<(ChatModel, Option<(u64, Instant)>)> {
+        self.expire_kept_chats();
+        let server = self.chat_server();
+        if let Some(at) = self
+            .chats_kept
+            .iter()
+            .position(|kept| kept.pane == pane && kept.agent == agent && kept.server == server)
+        {
+            let mut kept = self.chats_kept.remove(at);
+            kept.model.shown_again();
+            return Some((kept.model, kept.channel));
+        }
+        self.pending_sends.remove(&(server, pane, agent.to_string()))
+            .map(|pending| (pending.into_chat(pane), None))
+    }
+
+    /// Kept chats left too long ago go, and the channels of ones left a
+    /// while ago close.
+    fn expire_kept_chats(&mut self) {
+        let now = Instant::now();
+        let gone: Vec<KeptChat> = self
+            .chats_kept
+            .extract_if(.., |kept| now.duration_since(kept.left) >= CHAT_KEPT_FOR)
+            .collect();
+        for kept in gone {
+            self.evict_chat(kept);
+        }
+        for kept in &mut self.chats_kept {
+            if kept.channel.is_some() && now.duration_since(kept.left) >= CHANNEL_KEPT_FOR {
+                if let (Some((generation, _)), Some(link)) = (kept.channel.take(), &self.link) {
+                    link.chat_close(generation);
+                }
+            }
+        }
+    }
+
+    /// The connection the kept chats' channels went over went: none of
+    /// them is open any more.
+    fn forget_kept_channels(&mut self) {
+        for kept in &mut self.chats_kept {
+            kept.channel = None;
+        }
+    }
+
+    /// See whether the connection a chat opens on still carries: after the
+    /// phone was away (in the background, on another network) it may be
+    /// gone without having said so, and the chat's channel would wait on it
+    /// in vain. A dead one is found in seconds and dialled again, and the
+    /// chat opens again after the new connection identifies its server.
+    fn probe_for_chat(&self) {
+        if let Some(link) = &self.link {
+            link.probe();
+        }
+    }
+
+    /// `op` for the chat's bridge; one that cannot go out leaves the chat
+    /// saying it is cut off, not seeming to have taken it.
+    fn chat_op_or_end(&mut self, op: ChatOp) {
+        if !self.chat_op(op) {
+            if let Some(chat) = self.chat.as_mut() {
+                chat.model.ended(false, "not connected");
+            }
+        }
+    }
+
+    /// Whether `op` went out to the chat's bridge.
+    fn chat_op(&mut self, op: ChatOp) -> bool {
+        self.chat_op_with_request(op, None)
+    }
+
+    fn chat_op_with_request(&mut self, op: ChatOp, request: Option<&str>) -> bool {
+        let Some(chat) = self.chat.as_mut() else {
+            return false;
+        };
+        let encoded = if let Some(id) = chat.model.binding() {
+            serde_json::to_value(&op).and_then(|mut v| {
+                v["binding"] = serde_json::json!(id);
+                if let Some(request) = request { v["request"] = serde_json::json!(request); }
+                serde_json::to_string(&v)
+            })
+        } else {
+            serde_json::to_string(&op)
+        };
+        let sent = match (&self.link, encoded) {
+            (Some(link), Ok(line)) => link.chat_send(chat.generation, line),
+            _ => false,
+        };
+        if sent {
+            // A refusal that comes next is of this, not of words said.
+            chat.model.sent_as(None);
+        }
+        sent
+    }
+
+    /// Words for the agent, and the files with them: on show at once as
+    /// sending, and sent now while the chat is connected -- else held, to
+    /// go once it is (`chat_send_held`). A command, which shows no row, is
+    /// put back in the field while it is not.
+    fn chat_say(&mut self, text: String, attachments: Vec<thinkterm_agent_chat::Attachment>) {
+        let Some(chat) = self.chat.as_mut() else {
+            return;
+        };
+        let connected = chat.model.connected();
+        match chat.model.sending(&text, &attachments) {
+            Some(_) if !connected => {}
+            None if !connected => chat.model.command_not_sent(&text),
+            id => self.chat_send_as(id, text, attachments),
+        }
+    }
+
+    /// Send what was said as `id` (none for a command). Words that cannot
+    /// go out now are held, to go once the chat is connected again: the
+    /// connection's going says the chat is cut off. A command is put back
+    /// in the field.
+    fn chat_send_as(&mut self, id: Option<String>, text: String, attachments: Vec<thinkterm_agent_chat::Attachment>) {
+        let sent = self.chat_op(ChatOp::Send { text: text.clone(), attachments });
+        let Some(chat) = self.chat.as_mut() else {
+            return;
+        };
+        match (sent, id) {
+            (true, id) => chat.model.sent_as(id),
+            (false, Some(id)) => chat.model.hold(&id),
+            (false, None) => chat.model.command_not_sent(&text),
+        }
+    }
+
+    /// What was said while the chat was not connected, sent now that it is.
+    fn chat_send_held(&mut self) {
+        let held = match self.chat.as_mut() {
+            Some(chat) => chat.model.take_held(),
+            None => return,
+        };
+        let several = held.len() > 1;
+        for (id, text, attachments) in held {
+            self.chat_send_as(Some(id), text, attachments);
+        }
+        // A refusal that comes now cannot be told to be of which.
+        if several {
+            if let Some(chat) = self.chat.as_mut() {
+                chat.model.sent_as(None);
+            }
+        }
+    }
+
+    /// The chat on show, as the shell draws it: its new small pictures
+    /// first ("chat_picture", each once, by the key its rows name them
+    /// by), a file it asked to see ("chat_file", once), then the view.
+    fn publish_chat(&mut self) {
+        self.publish_chat_change(ViewChange::Snapshot);
+    }
+
+    fn publish_chat_change(&mut self, change: ViewChange) {
+        self.chat_owed = None;
+        self.chat_made = Instant::now();
+        if let (Some(app), Some(chat)) = (&self.app, &self.chat) {
+            app.set_chat_pane(Some((chat.pane as usize, chat.model.history_ready())));
+        }
+        self.touch_loaded_chat();
+        if let Some(chat) = self.chat.as_mut() {
+            chat.revision += 1;
+            if let (Some(subscription), ViewChange::LastReply) = (chat.subscription, change) {
+                if let Some(value) = chat.model.last_reply_update() {
+                    let update = ChatPublication { subscription, revision: chat.revision, value };
+                    self.notify.on_published("chat_reply".into(), json(&update));
+                    return;
+                }
+            }
+            for (key, data) in chat.model.new_pictures() {
+                let picture = serde_json::json!({ "pane": chat.pane, "key": key, "data": data });
+                self.notify.on_published("chat_picture".into(), picture.to_string());
+            }
+            for file in chat.model.take_files() {
+                let shown = serde_json::json!({ "pane": chat.pane, "binding": chat.model.binding(), "file": file });
+                self.notify.on_published("chat_file".into(), shown.to_string());
+            }
+            let view = chat.model.view();
+            if let Some(subscription) = chat.subscription {
+                let snapshot = ChatPublication { subscription, revision: chat.revision, value: view };
+                self.notify.on_published("chat_snapshot".into(), json(&snapshot));
+            } else {
+                self.notify.on_published("chat".into(), json(&view));
+            }
+        }
+    }
+
+    /// The chat as its bridge left it, once its time has come.
+    fn publish_chat_owed(&mut self) {
+        if let Some(change) = self.chat_owed {
+            if self.chat_made.elapsed() >= CHAT_EVERY {
+                self.publish_chat_change(change);
+            }
+        }
+    }
+
+    fn touch_loaded_chat(&mut self) {
+        if let (Some(app), Some(chat)) = (&self.app, &mut self.chat) {
+            if chat.touch_pending && chat.model.history_ready() && self.platform.shown() {
+                chat.touch_pending = !app.touch_loaded_chat(chat.pane as usize);
+            }
+        }
+    }
+
+    fn view_set(&self) -> ViewSet {
+        ViewSet {
+            revision: 0,
+            connection: self.link_serial,
+            tabs: self.view("tabs"),
+            threads: self.view("threads"),
+            tree: self.view("tree"),
+            sidebar: self.view("sidebar"),
+            navs: self.view("navs"),
+            panes: self.view("panes"),
+            agents: self.view("agents"),
+            status: self.view("status"),
+            layout: self.view("layout"),
+        }
+    }
+
+    /// The focused pane's visible rows (`App::screen_text`) as JSON.
+    fn screen_json(&self) -> String {
+        self.app
+            .as_ref()
+            .and_then(|app| app.screen_text())
+            .map(|t| json(&t))
+            .unwrap_or_else(|| "null".into())
+    }
+
+    fn handle(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Attach {
+                layer,
+                width,
+                height,
+                scale,
+                reply,
+            } => {
+                let generation = match self.attach(layer, width, height, scale) {
+                    Ok(generation) => generation,
+                    Err(err) => {
+                        self.fail(format!("attach: {err:#}"));
+                        0
+                    }
+                };
+                let _ = reply.send(generation);
+            }
+            Cmd::Resize {
+                generation,
+                width,
+                height,
+                scale,
+            } => self.resize(generation, width, height, scale),
+            Cmd::Detach { generation, reply } => {
+                self.detach(generation);
+                let _ = reply.send(());
+            }
+            Cmd::Render => self.render(),
+            Cmd::SetTerminalCovered(covered) => {
+                self.terminal_covered = covered;
+                if let Some(app) = &self.app {
+                    if !covered && self.platform.shown() && self.target.is_some() {
+                        app.fit_mobile_atlases(true, MOBILE_ATLAS_SIDE);
+                        self.gpu_poll_at = None;
+                    }
+                    app.set_terminal_covered(covered);
+                } else if !covered {
+                    self.request_frame();
+                }
+            }
+            Cmd::Animate(on) => {
+                self.animating = on;
+                if on {
+                    self.request_frame();
+                }
+            }
+            Cmd::Stats { reply } => {
+                let _ = reply.send(self.stats_json());
+            }
+            Cmd::Shutdown => {}
+            Cmd::Connect { params, painter } => {
+                crate::security_key::ask_again();
+                if let Err(err) = self.connect(params, painter) {
+                    self.fail(format!("connect: {err:#}"));
+                    self.conn = Conn::Disconnected(format!("{err:#}"));
+                    self.set_status(&format!("failed: {err:#}"));
+                    self.chat_off(&format!("{err:#}"));
+                }
+            }
+            Cmd::Disconnect => {
+                self.disconnect();
+                self.set_status("disconnected");
+                // Asked for (not a redial, which `connect` makes): no word
+                // will come of the agents now, so none is left waiting.
+                self.forget_agents();
+            }
+            Cmd::Net { serial, dial, net } => self.on_net(serial, dial, net),
+            Cmd::Dialed { serial, outcome } => self.on_dialed(serial, outcome),
+            Cmd::Attached { serial, outcome } => self.on_attached(serial, outcome),
+            Cmd::Key {
+                name,
+                ctrl,
+                alt,
+                shift,
+            } => {
+                let Some(app) = self.app.clone() else {
+                    return;
+                };
+                let dom = DomKey {
+                    key: &name,
+                    code: "",
+                    ctrl,
+                    alt,
+                    shift,
+                    meta: false,
+                    composing: false,
+                };
+                match map_key(&dom) {
+                    Some((key, mods)) => {
+                        self.stats.inputs_sent += 1;
+                        app.key_down(key, mods, shift);
+                    }
+                    None => self.notify.on_log(format!("key {name:?} has no mapping")),
+                }
+            }
+            Cmd::Text(text) => {
+                if let Some(app) = &self.app {
+                    if !text.is_empty() {
+                        self.stats.inputs_sent += 1;
+                        app.text(&text);
+                    }
+                }
+            }
+            Cmd::Paste(text) => {
+                if let Some(app) = &self.app {
+                    self.stats.inputs_sent += 1;
+                    app.paste(&text);
+                }
+            }
+            Cmd::Scroll(lines) => {
+                if let Some(app) = self.app.clone() {
+                    let vp = self.platform.viewport();
+                    app.wheel(&WheelInput {
+                        x: vp.width / 2.0,
+                        y: vp.height / 2.0,
+                        // The shell counts lines back into history; the
+                        // App counts down the page.
+                        delta: WheelDelta::Lines(-(lines as f64)),
+                        mods: KeyModifiers::NONE,
+                        ctrl: false,
+                        trusted: true,
+                    });
+                }
+            }
+            Cmd::Composing(on) => {
+                self.composing = on;
+                if let Some(app) = &self.app {
+                    app.composing(on);
+                }
+            }
+            Cmd::View { name, reply } => {
+                let _ = reply.send(self.view(&name));
+            }
+            Cmd::UploadFor(id) => {
+                if let Some(app) = &self.app {
+                    self.upload_panes.insert(id, (app.focused_pane(), app.server_id()));
+                }
+                self.upload_hosts.insert(id, self.icons_host.clone());
+            }
+            Cmd::Upload { id, name, path } => {
+                // The pane focused as it was begun; one begun with no App
+                // yet, the one focused now.
+                if let Some(app) = &self.app {
+                    self.upload_panes.entry(id).or_insert_with(|| (app.focused_pane(), app.server_id()));
+                }
+                let moved = self.upload_hosts.remove(&id).is_some_and(|begun| begun != self.icons_host);
+                if moved {
+                    self.upload_ended(id, Err("the host changed".into()));
+                } else if !self.link.as_ref().is_some_and(|link| link.upload(id, name, path)) {
+                    self.upload_ended(id, Err("not connected".into()));
+                }
+            }
+            Cmd::PasteUpload { id, text } => {
+                // Not on a server started anew since, or another -- the App
+                // may have reconnected to one by itself meanwhile: its pane
+                // ids are other terminals'. The upload says where the file
+                // went all the same.
+                if let (Some((pane, server)), Some(app)) = (self.upload_panes.remove(&id), &self.app) {
+                    if server.is_some() && server == app.server_id() {
+                        self.stats.inputs_sent += 1;
+                        app.paste_into(pane, &text);
+                    }
+                }
+            }
+            // Forgotten for the dials made again by itself too: they ask
+            // for the key the host has now.
+            Cmd::ForgetHostKey => {
+                if let Some(link) = &self.link {
+                    link.forget_host_key();
+                }
+                if let Some(ssh) = self.ssh.as_mut() {
+                    ssh.known_host = None;
+                }
+            }
+            Cmd::ForgetJumpHostKey => {
+                if let Some(link) = &self.link {
+                    link.forget_jump_host_key();
+                }
+                if let Some(jump) = self.ssh.as_mut().and_then(|ssh| ssh.jump.as_mut()) {
+                    jump.known_host = None;
+                }
+            }
+            Cmd::CheckConnection => {
+                // A dial that failed is made again now, its waits forgiven:
+                // the phone came back to the app, or to a network.
+                crate::security_key::ask_again();
+                if self.redialing && !self.redial_lasting && self.app.is_none() && matches!(self.conn, Conn::Disconnected(_)) {
+                    self.redial_tries = 0;
+                    self.redial_wait = REDIAL_FIRST;
+                    self.redial_at = Some(Instant::now());
+                }
+                if let Some(link) = &self.link {
+                    link.probe();
+                }
+                if let Some(app) = self.app.clone() {
+                    app.reconnect_now();
+                }
+            }
+            Cmd::UploadUnpasted(id) => {
+                self.upload_panes.remove(&id);
+            }
+            Cmd::CancelUpload(id) => {
+                // Its pane too, for one begun whose file never came.
+                self.upload_panes.remove(&id);
+                self.upload_hosts.remove(&id);
+                if let Some(link) = &self.link {
+                    link.cancel_upload(id);
+                }
+            }
+            Cmd::ChromeClick { action, pane, tab } => {
+                if let Some(app) = self.app.clone() {
+                    let click = thinkterm_web::commands::chrome_click(
+                        &action,
+                        pane.map(|p| p as usize),
+                        tab.map(|t| t as usize),
+                    );
+                    match click {
+                        Some(click) => app.on_chrome_click(click),
+                        None => self
+                            .notify
+                            .on_log(format!("chrome click {action:?} is not a thing")),
+                    }
+                }
+            }
+            Cmd::SideClick { kind, id, flag } => {
+                if let Some(app) = self.app.clone() {
+                    match thinkterm_web::commands::side_click(&kind, id, flag) {
+                        Some(click) => app.on_side_click(click),
+                        None => self
+                            .notify
+                            .on_log(format!("side click {kind:?} is not a thing")),
+                    }
+                }
+            }
+            Cmd::SideKey { key, value } => {
+                if let Some(app) = self.app.clone() {
+                    app.on_side_key(&key, value);
+                }
+            }
+            Cmd::ContextMenu { kind, id, reply } => {
+                let json = self
+                    .app
+                    .as_ref()
+                    .map(|app| json(&app.context_menu(&kind, &id)))
+                    .unwrap_or_else(|| "[]".into());
+                let _ = reply.send(json);
+            }
+            Cmd::MenuAction { id, reply } => {
+                let json = self
+                    .app
+                    .clone()
+                    .map(|app| json(&app.menu_action(&id)))
+                    .unwrap_or_else(|| "{\"handled\":false,\"copy\":null,\"paste\":false}".into());
+                let _ = reply.send(json);
+            }
+            Cmd::SetSpace(id) => {
+                if let Some(app) = &self.app {
+                    app.set_space(&id);
+                }
+            }
+            Cmd::MoveRow { kind, id, before } => {
+                if let Some(app) = self.app.clone() {
+                    let moved = match kind.as_str() {
+                        "thread" => app.move_thread(&id, before.as_deref()),
+                        "project" => app.move_project(&id, before.as_deref()),
+                        _ => false,
+                    };
+                    if !moved {
+                        self.notify
+                            .on_log(format!("move {kind} {id:?} before {before:?} refused"));
+                    }
+                }
+            }
+            Cmd::TakeOver => {
+                if let Some(app) = self.app.clone() {
+                    app.take_over();
+                }
+            }
+            Cmd::Chat(cmd) => self.chat_cmd(cmd),
+            Cmd::ChatSubmit { request, binding, text, attachments } => self.chat_submit(request, binding, text, attachments),
+            Cmd::ChatAction(binding, cmd) => {
+                if self.chat_accepts(binding.as_deref()) {
+                    self.chat_cmd(cmd);
+                }
+            }
+            Cmd::AgentToggleSubtasks(pane) => {
+                if let Some(app) = &self.app {
+                    app.agent_toggle_subtasks(pane as usize);
+                    // The App tells of no change for a fold, as the page
+                    // redraws the panel itself: the views are made again.
+                    self.views_dirty.set(true);
+                }
+            }
+            Cmd::Pointer { kind, x, y } => {
+                if let Some(app) = self.app.clone() {
+                    let what = match kind.as_str() {
+                        "down" => thinkterm_web::app::Pointer::Down,
+                        "move" => thinkterm_web::app::Pointer::Move,
+                        _ => thinkterm_web::app::Pointer::Up,
+                    };
+                    app.pointer(
+                        &PointerInput {
+                            x,
+                            y,
+                            button: 0,
+                            buttons_down: what != thinkterm_web::app::Pointer::Up,
+                            mods: KeyModifiers::NONE,
+                        },
+                        what,
+                    );
+                }
+            }
+            Cmd::Mouse { kind, x, y, button, held, mods } => {
+                if let Some(app) = self.app.clone() {
+                    let what = match kind.as_str() {
+                        "down" => thinkterm_web::app::Pointer::Down,
+                        "move" => thinkterm_web::app::Pointer::Move,
+                        _ => thinkterm_web::app::Pointer::Up,
+                    };
+                    app.pointer(&PointerInput { x, y, button, buttons_down: held, mods }, what);
+                }
+            }
+            Cmd::Wheel { x, y, lines } => {
+                if let Some(app) = self.app.clone() {
+                    app.wheel(&WheelInput {
+                        x,
+                        y,
+                        delta: WheelDelta::Lines(-lines),
+                        mods: KeyModifiers::NONE,
+                        ctrl: false,
+                        trusted: true,
+                    });
+                }
+            }
+            Cmd::WheelPx { x, y, px } => {
+                if let Some(app) = self.app.clone() {
+                    app.wheel(&WheelInput {
+                        x,
+                        y,
+                        delta: WheelDelta::Pixels(px),
+                        mods: KeyModifiers::NONE,
+                        ctrl: false,
+                        trusted: true,
+                    });
+                }
+            }
+            Cmd::ScreenText { reply } => {
+                let _ = reply.send(self.screen_json());
+            }
+            Cmd::MouseGrabbedAt { x, y, reply } => {
+                let _ = reply.send(self.app.as_ref().is_some_and(|app| app.mouse_grabbed_at(x, y)));
+            }
+            Cmd::TextBetween { anchor, head, reply } => {
+                let _ = reply.send(self.app.as_ref().and_then(|app| app.text_between(anchor, head)));
+            }
+            Cmd::SetSelection { anchor, head } => {
+                if let Some(app) = self.app.clone() {
+                    app.set_selection(anchor, head);
+                }
+            }
+            Cmd::ClearSelection => {
+                if let Some(app) = self.app.clone() {
+                    app.clear_selection();
+                }
+            }
+            Cmd::Preview { pane, rows } => {
+                if let Some(app) = self.app.clone() {
+                    let notify = Arc::clone(&self.notify);
+                    let task = app.preview_lines(pane, rows);
+                    let _ = self.pool.spawner().spawn_local(async move {
+                        match task.await {
+                            Ok(rows) => notify.on_preview(pane as u32, json(&rows)),
+                            Err(err) => notify.on_log(format!("preview of pane {pane}: {err:#}")),
+                        }
+                    });
+                }
+            }
+            Cmd::ScreenPreview { pane } => {
+                if let Some(app) = self.app.clone() {
+                    let notify = Arc::clone(&self.notify);
+                    let task = app.preview_tab(pane);
+                    let _ = self.pool.spawner().spawn_local(async move {
+                        match task.await {
+                            Ok(screen) => notify.on_preview(pane as u32, json(&screen)),
+                            Err(err) => notify.on_log(format!("tab of pane {pane}: {err:#}")),
+                        }
+                    });
+                }
+            }
+            Cmd::SelectedText { reply } => {
+                let _ = reply.send(self.app.as_ref().and_then(|app| app.selected_text()));
+            }
+            Cmd::FocusedPane { reply } => {
+                let _ = reply.send(self.app.as_ref().map(|app| app.focused_pane() as u32));
+            }
+            Cmd::StepFont(by) => {
+                if let Some(app) = self.app.clone() {
+                    app.step_font(by);
+                }
+            }
+            Cmd::SetSetting { key, value } => {
+                self.settings.retain(|(k, _)| k != &key);
+                self.settings.push((key.clone(), value.clone()));
+                // A dial waiting to be made again follows the setting.
+                if key == "auto-reconnect" && self.app.is_none() && self.ssh.is_some() {
+                    self.redialing = self.auto_reconnect();
+                    if !self.redialing {
+                        // A wait shown as "connecting" is a failure now.
+                        if self.redial_at.take().is_some() {
+                            if let Conn::Disconnected(reason) = &self.conn {
+                                let status = format!("failed: {reason}");
+                                self.set_status(&status);
+                            }
+                        }
+                    } else if !self.redial_lasting && matches!(self.conn, Conn::Disconnected(_)) {
+                        // Back on: what failed is made again now, as the
+                        // App does for a connection it had.
+                        self.redial_tries = 0;
+                        self.redial_wait = REDIAL_FIRST;
+                        self.redial_at = Some(Instant::now());
+                    }
+                }
+                // Turned off, a connection that is down no longer comes back
+                // by itself: a chat waiting on it says it was cut off.
+                if key == "auto-reconnect" && !self.auto_reconnect() && self.chat.as_ref().is_some_and(|chat| chat.model.reconnects()) {
+                    let down = self.app.as_ref().is_none_or(|app| !app.connected()) || self.link.is_none();
+                    if down {
+                        self.chat_off("disconnected");
+                    }
+                }
+                if let Some(app) = self.app.clone() {
+                    if let Err(err) = app.set_setting(&key, &value) {
+                        self.notify.on_log(format!("setting {key}: {err}"));
+                    }
+                    if key == "language" && self.chat.as_ref().is_some_and(|chat| chat.subscription.is_some()) {
+                        self.publish_chat();
+                    }
+                    if key == "terminal-scheme" && !self.palette_tellable() {
+                        self.palette_untold = true;
+                    }
+                }
+            }
+            Cmd::SetPalette(scheme) => {
+                self.palette = scheme.clone();
+                if let Some(app) = self.app.clone() {
+                    Self::apply_palette(&app, &self.notify, scheme.as_deref());
+                    if !self.palette_tellable() {
+                        self.palette_untold = true;
+                    }
+                }
+            }
+            Cmd::SetFallbackPalette { scheme, unchosen } => {
+                self.fallback = scheme.map(|scheme| (scheme, unchosen));
+                if let Some(app) = self.app.clone() {
+                    Self::apply_fallback(&app, &self.notify, self.fallback.as_ref());
+                    if !self.palette_tellable() {
+                        self.palette_untold = true;
+                    }
+                }
+            }
+            Cmd::SetShown(shown) => {
+                if !self.platform.set_shown(shown) {
+                    return;
+                }
+                self.notify.on_log(format!("shown: {shown}"));
+                if let Some(app) = self.app.clone() {
+                    // As the browser does for a page or a machine coming on
+                    // show: what it shows is looked at, sized and listed
+                    // again, so a tab it shows is claimed now.
+                    app.visibility_changed(shown);
+                    if shown {
+                        if self.target.is_some() && !self.terminal_covered {
+                            app.fit_mobile_atlases(true, MOBILE_ATLAS_SIDE);
+                            self.gpu_poll_at = None;
+                        }
+                        app.resize();
+                        self.refresh_layout();
+                        self.tell_palette(&app);
+                    } else {
+                        // A tab zoomed for want of room goes back to its
+                        // split while nobody looks at it here.
+                        app.leave_one_pane();
+                    }
+                }
+            }
+            Cmd::OnePane(one) => {
+                if self.platform.set_one_pane(one) {
+                    if let Some(app) = self.app.clone() {
+                        app.one_pane_changed();
+                    }
+                    self.views_dirty.set(true);
+                }
+            }
+            Cmd::ViewsRead => self.views_dirty.set(true),
+            Cmd::WantRepos(wanted) => {
+                self.repos_wanted = wanted;
+                if let Some(app) = self.app.clone() {
+                    app.set_wants_repos(wanted);
+                }
+            }
+            Cmd::MemoryWarning => {
+                for kept in std::mem::take(&mut self.chats_kept) {
+                    self.evict_chat(kept);
+                }
+                if (self.target.is_none() || self.terminal_covered || !self.platform.shown()) && self.app.as_ref()
+                    .is_some_and(|app| app.fit_mobile_atlases(false, MOBILE_ATLAS_SIDE)) {
+                    self.finish_idle_uploads();
+                }
+            }
+            Cmd::ListViews(listed, viewport) => {
+                if let Some((width, height, scale)) = viewport {
+                    self.list_viewport = viewport;
+                    if self.target.is_none() {
+                        self.platform.set_viewport(width, height, scale);
+                    }
+                }
+                if listed && !self.views_listed && !self.platform.shown() {
+                    self.refresh_layout();
+                }
+                self.views_listed = listed;
+                // What changed while nobody looked is made now.
+                if listed {
+                    self.views_dirty.set(true);
+                    if matches!(self.conn, Conn::Attaching) && self.list_viewport.is_some() {
+                        self.start_attach();
+                    }
+                }
+            }
+            Cmd::WantScreen(wanted) => {
+                self.screen_wanted = wanted;
+                // Made at once rather than at the next paint, and sent even
+                // when they read as the ones left from before.
+                self.screen_dirty = wanted;
+                self.screen_fresh = wanted;
+            }
+        }
+    }
+
+    /// A scheme chosen off screen or while the link is down reaches the
+    /// server only from a terminal on show, over a link that is up: told
+    /// when both hold, kept until then. (Applying it again would not tell
+    /// it: the App has it.)
+    fn tell_palette(&mut self, app: &Rc<App<MobilePlatform, SshLink>>) {
+        if self.palette_untold && self.palette_tellable() {
+            self.palette_untold = false;
+            app.advise_palette();
+        }
+    }
+
+    /// The App tells the server a scheme as it is applied.
+    fn palette_tellable(&self) -> bool {
+        self.platform.shown() && self.link.as_ref().is_some_and(|link| link.is_open())
+    }
+
+    fn apply_palette(app: &Rc<App<MobilePlatform, SshLink>>, notify: &Arc<dyn Notify>, scheme: Option<&str>) {
+        let palette = match scheme {
+            None => None,
+            Some(json) => match thinkterm_web::settings::SchemeColors::parse(json).and_then(|c| c.to_palette()) {
+                Ok(palette) => Some(palette),
+                Err(err) => {
+                    notify.on_log(format!("scheme: {err}"));
+                    return;
+                }
+            },
+        };
+        app.set_terminal_palette(palette);
+    }
+
+    fn apply_fallback(
+        app: &Rc<App<MobilePlatform, SshLink>>,
+        notify: &Arc<dyn Notify>,
+        fallback: Option<&(String, Option<String>)>,
+    ) {
+        let read = |json: &str| {
+            thinkterm_web::settings::SchemeColors::parse(json)
+                .and_then(|colors| colors.to_palette())
+                .map_err(|err| notify.on_log(format!("scheme: {err}")))
+                .ok()
+        };
+        let fallback = match fallback {
+            None => None,
+            Some((scheme, unchosen)) => {
+                let Some(scheme) = read(scheme) else {
+                    return;
+                };
+                Some((scheme, unchosen.as_deref().and_then(read)))
+            }
+        };
+        app.set_fallback_palette(fallback);
+    }
+
+    fn view(&self, name: &str) -> String {
+        let Some(app) = &self.app else {
+            return "null".into();
+        };
+        match name {
+            "tabs" => json(&app.tabs_view()),
+            "threads" => json(&app.threads_view()),
+            "tree" => json(&app.tree_view()),
+            "sidebar" => json(&app.sidebar_view()),
+            "navs" => json(&app.navs_view()),
+            "panes" => json(&app.panes_view()),
+            "agents" => json(&app.agents_view()),
+            "status" => json(&app.status_view()),
+            "layout" => app.layout_view(),
+            "strings" => json(&thinkterm_web::views::strings()),
+            // A pane's sub-tasks, every one: "subtasks:<pane>".
+            other => match other.strip_prefix("subtasks:").and_then(|pane| pane.parse().ok()) {
+                Some(pane) => json(&app.subtasks_view(pane)),
+                None => "null".into(),
+            },
+        }
+    }
+
+    /// Upload `id` is over: where it is on the host, or why it is not,
+    /// for the shell to read (`Core::upload_status`).
+    fn upload_ended(&mut self, id: u64, result: Result<String, String>) {
+        self.upload_hosts.remove(&id);
+        if result.is_err() {
+            self.upload_panes.remove(&id);
+        }
+        if let Ok(mut published) = self.published.lock() {
+            if let Some(upload) = published.uploads.get_mut(&id) {
+                upload.done = true;
+                match result {
+                    Ok(path) => upload.path = path,
+                    Err(error) => upload.error = error,
+                }
+            }
+        }
+    }
+
+    /// Every upload not yet over ends, for `reason`.
+    fn end_unfinished_uploads(&mut self, reason: &str) {
+        let unfinished: Vec<u64> = self
+            .published
+            .lock()
+            .map(|published| published.uploads.iter().filter(|(_, upload)| !upload.done).map(|(id, _)| *id).collect())
+            .unwrap_or_default();
+        for id in unfinished {
+            self.upload_ended(id, Err(reason.to_string()));
+        }
+    }
+
+    fn fail(&mut self, message: String) {
+        self.stats.errors += 1;
+        self.stats.last_error = message.clone();
+        self.notify.on_log(message);
+    }
+
+    /// The other address of the host's the connection went through, if it
+    /// went through one: told the shell as it changes (`Notify::on_published`,
+    /// "via", empty for none), on each dial and each close -- the App's own
+    /// redial among them, which leaves the status as it was.
+    fn set_via(&mut self, via: Option<String>) {
+        if via != self.via {
+            self.notify.on_published("via".into(), via.clone().unwrap_or_default());
+            self.via = via;
+        }
+    }
+
+    fn set_status(&mut self, status: &str) {
+        if self.status != status {
+            self.status = status.to_string();
+            self.notify.on_status(self.status.clone());
+            self.views_dirty.set(true);
+        }
+    }
+
+    fn request_frame(&mut self) {
+        self.stats.frames_requested += 1;
+        self.platform.request_frame();
+    }
+
+    // ----- connection -----
+
+    fn connect(&mut self, params: ConnectParams, painter: Box<dyn GlyphPainter>) -> Result<()> {
+        self.disconnect();
+        // No host's cards on another's tabs: the built-in ones until this
+        // host's are read. The same host again keeps its own meanwhile.
+        let host = (params.ssh.host.clone(), params.ssh.port, params.ssh.user.clone());
+        if self.icons_host.as_ref() != Some(&host) {
+            self.show_icons(icons::catalog());
+            self.icons_host = Some(host);
+            // Another host's panes are other agents.
+            self.chats_kept.clear();
+            self.pending_sends.clear();
+        }
+        self.device_id = params.device_id.clone();
+        let mut faces = Vec::new();
+        for path in &params.font_paths {
+            let bytes = std::fs::read(path).with_context(|| format!("reading the font {path}"))?;
+            let name = std::path::Path::new(path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("font")
+                .to_string();
+            faces.push(Face::new(&name, bytes, 0).with_context(|| name.clone())?);
+        }
+        anyhow::ensure!(!faces.is_empty(), "no fonts given");
+        self.fonts = Some(Rc::new(FontSet::new(faces)?));
+        self.size_pt = params.size_pt;
+        self.glyph_platform = Some(Rc::new(GlyphSeams::new(painter)));
+        self.ssh = Some(params.ssh.clone());
+        // As the App's own redial: only where the person lets it.
+        self.redialing = self.auto_reconnect();
+        self.redial_lasting = false;
+        self.redial_wait = REDIAL_FIRST;
+        self.redial_tries = 0;
+        // A chat on show opens again once this is up: it says so meanwhile.
+        if let Some(chat) = self.chat.as_mut() {
+            chat.model.lost();
+            self.publish_chat();
+        }
+        self.dial(params.ssh)
+    }
+
+    /// Dial `ssh` on a link of its own; what comes of it is `Cmd::Dialed`.
+    fn dial(&mut self, ssh: SshParams) -> Result<()> {
+        let tx = self.cmd_tx.clone();
+        let serial = self.link_serial;
+        let deliver: Box<dyn Fn(u64) -> Box<dyn Fn(Net) + Send>> = Box::new(move |dial| {
+            let tx = tx.clone();
+            Box::new(move |net| {
+                let _ = tx.send(Cmd::Net { serial, dial, net });
+            })
+        });
+        let link = SshLink::new(ssh.clone(), deliver);
+        let dial = link.connect();
+        self.link = Some(link);
+        self.set_via(None);
+        self.conn = Conn::Connecting;
+        self.set_status(&format!("connecting to {}@{}:{}", ssh.user, ssh.host, ssh.port));
+        let tx = self.cmd_tx.clone();
+        self.pool
+            .spawner()
+            .spawn_local(async move {
+                let outcome = dial.await.map_err(|e| format!("{e:#}"));
+                let _ = tx.send(Cmd::Dialed { serial, outcome });
+            })
+            .map_err(|e| anyhow!("spawning the dial: {e}"))?;
+        Ok(())
+    }
+
+    /// End the connection. The App goes with it; its GPU state comes back
+    /// to the core so the next connection (or the demo) can draw. The
+    /// surface, if lent, is dropped: the shell re-attaches it by calling
+    /// `attach_surface` again, which is what it does on any change anyway.
+    fn disconnect(&mut self) {
+        // What was on its way goes with the connection: its word that it
+        // ended would come from the old link, and be dropped below.
+        self.end_submission_unanswered();
+        self.end_unfinished_uploads("disconnected");
+        // A chat on show has no channel without it: it says so, rather than
+        // take words it cannot send. The next connection opens it again.
+        self.chat_redial_at = None;
+        if let Some(chat) = self.chat.as_mut() {
+            chat.model.ended(false, "disconnected");
+            self.publish_chat();
+        }
+        // The chats left lose their channels with it.
+        self.forget_kept_channels();
+        // Invalidate queued completions even if no new connection follows,
+        // or the next connect fails before it can create its link.
+        self.link_serial += 1;
+        self.attaching = false;
+        // Nothing is dialled again by itself after this: a connect arms it,
+        // and gives the login again (none is kept meanwhile).
+        self.redialing = false;
+        self.redial_at = None;
+        self.ssh = None;
+        // Its close is dropped as an earlier link's (the serial above): the
+        // address it went through goes now.
+        self.set_via(None);
+        if let Some(link) = self.link.take() {
+            link.shutdown();
+        }
+        if let Some(app) = self.app.take() {
+            self.observed_runs = app.take_observed_runs();
+            // A tab it zoomed for want of room is the next App's to put
+            // back, should that be on the same server.
+            self.one_pane_zoomed = app.one_pane_zoomed().zip(app.server_id()).map(|(zoomed, server)| (server, zoomed));
+            // And the server's scheme, for the next App there to start with.
+            if let Some(kept) = app.server_id().zip(app.server_palette()) {
+                self.server_palette = Some(kept);
+            }
+            // Cut the link's hold on the App, then let every task on the
+            // wire see the link gone and finish, so nothing but this
+            // handle is left holding it.
+            app.retire();
+            self.pool.run_until_stalled();
+            // The device, the pipeline and the surface come back to the
+            // core for the next connection (or the demo).
+            match App::into_gpu(app) {
+                Ok(gpu) => self.gpu = Some(gpu),
+                Err(app) => {
+                    // Something still holds the App. It must never draw
+                    // again on a window the shell may release: take the
+                    // surface from it and unhook its frame handler, then
+                    // remake the GPU state on the target still attached.
+                    app.with_gpu(|gpu| gpu.detach_surface());
+                    self.platform.set_frame_handler(Box::new(|| {}));
+                    drop(app);
+                    self.gpu = None;
+                    self.notify
+                        .on_log("the App was still in use; remaking the GPU state".into());
+                    self.remake_gpu();
+                }
+            }
+            // Every timer and interval belonged to that App.
+            self.platform.clear_timers();
+            self.views_dirty.set(true);
+        }
+        if self.target.is_none() {
+            self.gpu = None;
+            self.gpu_poll_at = None;
+        }
+        self.fonts = None;
+        self.glyph_platform = None;
+        self.conn = Conn::Idle;
+    }
+
+    /// A fresh device and swapchain on the surface the shell still lends,
+    /// for when the old ones went away with a retired App.
+    fn remake_gpu(&mut self) {
+        let Some(target) = self.target.as_ref() else {
+            return;
+        };
+        let (layer, width, height) = (target.layer, target.width, target.height);
+        let made = self.surface_from_layer(layer).and_then(|surface| {
+            futures::executor::block_on(Gpu::for_viewport(gpu_instance(), Some(surface), width, height))
+        });
+        match made {
+            Ok(gpu) => {
+                let info = gpu.adapter_info.name.clone();
+                self.gpu = Some(gpu);
+                self.notify.on_log(format!("gpu ready again: {info}"));
+            }
+            Err(err) => {
+                self.target = None;
+                self.notify.on_log(format!(
+                    "remaking the GPU state failed: {err:#} -- attach the surface again"
+                ));
+            }
+        }
+    }
+
+    /// Start with the size that settings replay will apply to this connection.
+    fn attach_font_pt(&self) -> f64 {
+        self.settings.iter().find(|(key, _)| key == "font")
+            .and_then(|(_, json)| serde_json::from_str::<thinkterm_web::settings::FontMode>(json).ok())
+            .and_then(|mode| mode.pinned_pt())
+            .unwrap_or(self.size_pt)
+    }
+
+    /// Whether a lost connection is dialled again by itself: the shell's
+    /// `auto-reconnect` setting, on unless it says otherwise.
+    fn auto_reconnect(&self) -> bool {
+        self.settings
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "auto-reconnect")
+            .is_none_or(|(_, value)| value != "false")
+    }
+
+    /// A dial that came to nothing before its App was up: made again after
+    /// a wait, unless what failed would fail again (the login refused, the
+    /// host's key to approve, no ThinkTerm there), or it was tried enough;
+    /// then a tap makes it again, or (when it was only tried enough) the
+    /// phone coming back.
+    /// True when it is to be made again: the status then reads as a dial on
+    /// its way ("connecting to …"), so a phone keeps its connection up
+    /// meanwhile, and takes it through the background as a dial.
+    fn dial_failed(&mut self, reason: &str) -> bool {
+        if !self.redialing || self.app.is_some() {
+            return false;
+        }
+        // A dial's failure is told twice (its link closes, its dial ends):
+        // once is counted.
+        if self.redial_at.is_some() {
+            return true;
+        }
+        let said = reason.to_ascii_lowercase();
+        let lasting = [
+            "refused the login",
+            "host key",
+            "key changed",
+            "authentication",
+            "permission denied",
+            "no thinkterm on the host",
+            "runs a newer thinkterm",
+            "runs an older thinkterm",
+            "private key",
+            "loading the key",
+            "passphrase",
+            // Cancelled, or no key came: dialling again would only put the
+            // sheet up again.
+            "security key",
+        ]
+        .iter()
+        .any(|word| said.contains(word));
+        if lasting {
+            self.redial_lasting = true;
+        }
+        if lasting || self.redial_tries >= REDIAL_TRIES {
+            self.redial_at = None;
+            return false;
+        }
+        self.redial_tries += 1;
+        self.redial_at = Some(Instant::now() + self.redial_wait);
+        if let Some(ssh) = &self.ssh {
+            // As the dial itself reads (the card names an unsaved host by
+            // it); why it failed goes to the log.
+            self.set_status(&format!("connecting to {}@{}:{}", ssh.user, ssh.host, ssh.port));
+        }
+        self.notify
+            .on_log(format!("dialling again in {} s: {reason}", self.redial_wait.as_secs()));
+        self.redial_wait = (self.redial_wait * 2).min(REDIAL_MOST);
+        true
+    }
+
+    /// The failed dial made again, once its wait is over.
+    fn redial_if_due(&mut self) {
+        if self.redial_at.is_none_or(|at| Instant::now() < at) {
+            return;
+        }
+        self.redial_at = None;
+        let Some(ssh) = self.ssh.clone() else {
+            return;
+        };
+        if self.app.is_some() || !matches!(self.conn, Conn::Disconnected(_)) {
+            return;
+        }
+        // What the last link may still say is not this one's.
+        self.link_serial += 1;
+        self.attaching = false;
+        if let Some(link) = self.link.take() {
+            link.shutdown();
+        }
+        if let Err(err) = self.dial(ssh) {
+            self.fail(format!("redial: {err:#}"));
+            self.conn = Conn::Disconnected(format!("{err:#}"));
+            self.set_status(&format!("failed: {err:#}"));
+        }
+    }
+
+    fn on_dialed(&mut self, serial: u64, outcome: Result<(), String>) {
+        if serial != self.link_serial {
+            return;
+        }
+        match outcome {
+            Ok(()) => {
+                self.conn = Conn::Attaching;
+                self.set_status("connected; attaching");
+                self.start_attach();
+            }
+            Err(err) => {
+                self.fail(format!("dial: {err}"));
+                self.conn = Conn::Disconnected(err.clone());
+                self.link = None;
+                if !self.dial_failed(&err) {
+                    self.set_status(&format!("failed: {err}"));
+                    self.chat_off(&err);
+                }
+            }
+        }
+    }
+
+    fn on_net(&mut self, serial: u64, dial: u64, net: Net) {
+        if serial != self.link_serial {
+            // A thread of an earlier link, saying its goodbyes: the link
+            // it speaks for is gone, and the current one must not hear
+            // them as its own.
+            if let Net::Closed(reason) = net {
+                self.notify
+                    .on_log(format!("an earlier connection ended: {reason}"));
+            }
+            return;
+        }
+        let Some(link) = self.link.clone() else {
+            return;
+        };
+        let earlier = !link.is_dial(dial);
+        match net {
+            // A dial of this link's since shut down or replaced: what it
+            // says of its transport is not the current dial's, and its close
+            // would fail the dial now on its way. Its uploads end with it.
+            Net::Connected { .. } | Net::Data(_) | Net::HostKeyRequired { .. } if earlier => {}
+            // A chat's channel of a dial before is no chat of this one's.
+            Net::ChatLine { .. } | Net::ChatEnded { .. } if earlier => {}
+            Net::Closed(reason) if earlier => {
+                self.end_unfinished_uploads(&reason);
+                self.notify.on_log(format!("an earlier dial ended: {reason}"));
+            }
+            Net::Connected { via } => {
+                self.set_via(via);
+                link.opened();
+                // A scheme still untold for want of a link goes now.
+                if let Some(app) = self.app.clone() {
+                    self.tell_palette(&app);
+                }
+                // A chat on show lost its channel with the last connection,
+                // and the chats left theirs.
+                self.forget_kept_channels();
+            }
+            Net::ChatLine { generation, line } => {
+                if let Some(chat) = self.chat.as_mut().filter(|chat| chat.generation == generation) {
+                    if let Ok(event) = serde_json::from_str::<thinkterm_agent_chat::Ev>(&line) {
+                        if let thinkterm_agent_chat::Ev::Submission { request, accepted } = &event {
+                            if self.pending_submission.as_ref() == Some(request) { self.end_submission(*accepted); }
+                            return;
+                        }
+                        let rebound = matches!(&event, thinkterm_agent_chat::Ev::Binding { id, .. }
+                            if chat.model.binding() != Some(id.as_str()));
+                        let change = chat.model.event_change(event);
+                        if rebound { self.end_submission_unanswered(); }
+                        // What was said while it connected goes once it is.
+                        self.chat_send_held();
+                        // Lines close together are shown together.
+                        if self.chat_owed != Some(ViewChange::Snapshot) {
+                            self.chat_owed = Some(change);
+                        }
+                        self.publish_chat_owed();
+                    }
+                } else if let Some(kept) = self.chats_kept.iter_mut().find(|kept| kept.channel.is_some_and(|(open, _)| open == generation)) {
+                    // A chat left, kept up to date to show again as it is.
+                    kept.model.line(&line);
+                }
+            }
+            Net::ChatEnded {
+                generation,
+                missing,
+                reason,
+            } => {
+                if self.chat.as_ref().is_some_and(|chat| chat.generation == generation) {
+                    self.chat_ended(missing, &reason);
+                    self.publish_chat();
+                    // A channel that never opened is most often a connection
+                    // gone quiet: looked at, and dialled again if it is.
+                    if reason.contains("timed out") {
+                        self.probe_for_chat();
+                    }
+                } else if let Some(kept) = self.chats_kept.iter_mut().find(|kept| kept.channel.is_some_and(|(open, _)| open == generation)) {
+                    // A chat left lost its channel: opened again, it opens
+                    // a new one.
+                    kept.channel = None;
+                }
+            }
+            Net::Data(bytes) => {
+                self.stats.bytes_in += bytes.len() as u64;
+                if let Err(err) = link.feed(&bytes) {
+                    self.fail(format!("link: {err:#}"));
+                    link.closed(format!("{err:#}"));
+                }
+            }
+            Net::HostKeyRequired {
+                request_id,
+                fingerprint,
+                jump,
+                address,
+            } => self.notify.on_host_key_required(request_id, fingerprint, jump, address.unwrap_or_default()),
+            Net::Stderr(text) => self.notify.on_log(format!("remote: {}", text.trim_end())),
+            Net::Exit(code) => self
+                .notify
+                .on_log(format!("remote command exited with {code}")),
+            Net::TabIcons(Ok(cards)) => self.show_icons(cards),
+            Net::TabIcons(Err(err)) => self.notify.on_log(format!("tab icons: {err}")),
+            Net::UploadProgress { id, sent, total } => {
+                if let Ok(mut published) = self.published.lock() {
+                    if let Some(upload) = published.uploads.get_mut(&id) {
+                        (upload.sent, upload.total) = (sent, total);
+                    }
+                }
+            }
+            Net::Uploaded { id, result } => self.upload_ended(id, result),
+            Net::Closed(reason) => {
+                self.set_via(None);
+                // What was on its way went with the connection, and the
+                // channels of the chats left with it.
+                self.end_unfinished_uploads(&reason);
+                self.forget_kept_channels();
+                if self.chat.is_some() {
+                    self.chat_cut(&reason);
+                    self.publish_chat();
+                }
+                if self.app.is_none() {
+                    self.conn = Conn::Disconnected(reason.clone());
+                    // Gone before its App was up, which would have dialled
+                    // again: this dial is made again here.
+                    if !self.dial_failed(&reason) {
+                        self.set_status(&format!("disconnected: {reason}"));
+                        self.chat_off(&reason);
+                    }
+                }
+                // With an App up, its close handler takes it from here:
+                // it schedules the redial and reattaches on the same pane.
+                link.closed(reason);
+            }
+        }
+    }
+
+    /// Put `cards` on the tabs, for the App and the shell's drawing.
+    fn show_icons(&mut self, cards: thinkterm_tab_icons::WireCatalog) {
+        if !self.icons.set(cards) {
+            return;
+        }
+        if let Some(app) = &self.app {
+            if let Err(err) = app.set_tab_icons(&self.icons.json()) {
+                self.notify.on_log(format!("tab icons: {err}"));
+            }
+        }
+        // The shell redraws the cards when it sees the views move.
+        self.views_dirty.set(true);
+    }
+
+    fn attach_viewport(&self) -> Option<(u32, u32, f64)> {
+        self.target.as_ref().map(|t| (t.width, t.height, t.scale)).or(self.list_viewport)
+    }
+
+    /// The link is up: attach to the server's active pane at the grid the
+    /// surface holds (measured with the glyph metrics for this screen).
+    fn start_attach(&mut self) {
+        let (Some(link), Some(fonts)) = (self.link.clone(), self.fonts.clone()) else {
+            return;
+        };
+        if self.attaching {
+            // The one in flight attaches to whatever surface is there
+            // when it lands; the App resizes to it then.
+            return;
+        }
+        if self.gpu.is_none() && !(self.views_listed && self.list_viewport.is_some()) {
+            // Not a failure: the surface's arrival attaches.
+            self.notify.on_log("connected before the surface; attaching when it comes".into());
+            return;
+        }
+        let viewport = self.attach_viewport();
+        let scale = viewport.map(|(_, _, scale)| scale).unwrap_or(1.0);
+        let dpi = (self.platform.units_per_inch() * scale) as u32;
+        let size_pt = self.attach_font_pt();
+        let metrics = match fonts.metrics(size_pt, dpi) {
+            Ok(m) => thinkterm_web::glyphs::RenderMetrics::with_font_metrics(&m),
+            Err(err) => {
+                self.fail(format!("font metrics: {err:#}"));
+                return;
+            }
+        };
+        let (cw, ch) = (
+            metrics.cell_size.width as u32,
+            metrics.cell_size.height as u32,
+        );
+        let size = viewport.and_then(|(width, height, _)| {
+            grid_for(width.saturating_sub(2 * cw), height, cw, ch).map(|(cols, rows)| {
+                wezterm_term::TerminalSize {
+                    rows,
+                    cols,
+                    pixel_width: cols * cw as usize,
+                    pixel_height: rows * ch as usize,
+                    dpi,
+                }
+            })
+        });
+        self.notify.on_log(format!(
+            "cell {cw}x{ch} px at {} pt, {dpi} dpi; reporting {:?}",
+            size_pt,
+            size.map(|s| (s.cols, s.rows))
+        ));
+        // The identity the server compares leases against, derived from
+        // the install's id so it survives a relaunch.
+        let (epoch, id) = stable_identity(&self.device_id);
+        let me = thinkterm_proto::ClientId {
+            hostname: if cfg!(target_os = "android") { "android" } else { "ios" }.into(),
+            username: "mobile".into(),
+            pid: 0,
+            epoch,
+            id,
+            ssh_auth_sock: None,
+        };
+        let tx = self.cmd_tx.clone();
+        let serial = self.link_serial;
+        self.attaching = true;
+        let spawned = self.pool.spawner().spawn_local(async move {
+            let outcome = attach(&link, size, 0, me).await.map_err(|e| {
+                match e.downcast_ref::<ProtocolMismatch>() {
+                    Some(mismatch) => mismatch_text(mismatch),
+                    None => format!("{e:#}"),
+                }
+            });
+            let _ = tx.send(Cmd::Attached { serial, outcome });
+        });
+        if let Err(err) = spawned {
+            self.attaching = false;
+            self.fail(format!("spawning the handshake: {err}"));
+        }
+    }
+
+    fn attach_failed(&mut self, error: String) {
+        self.fail(format!("attach: {error}"));
+        // A link lost during the handshake may already have a more specific reason.
+        let reason = match &self.conn {
+            Conn::Disconnected(reason) => reason.clone(),
+            _ => error,
+        };
+        self.conn = Conn::Disconnected(reason.clone());
+        if let Some(link) = self.link.take() {
+            link.shutdown();
+        }
+        if !self.dial_failed(&reason) {
+            self.set_status(&format!("failed: {reason}"));
+            self.chat_off(&reason);
+        }
+    }
+
+    fn on_attached(&mut self, serial: u64, outcome: Result<Attached, String>) {
+        if serial != self.link_serial {
+            return;
+        }
+        self.attaching = false;
+        let attached = match outcome {
+            Ok(attached) => attached,
+            Err(err) => {
+                self.attach_failed(err);
+                return;
+            }
+        };
+        let (Some(link), Some(fonts), Some(glyph_platform)) =
+            (self.link.clone(), self.fonts.clone(), self.glyph_platform.clone())
+        else {
+            self.attach_failed("attached without a link or fonts".into());
+            return;
+        };
+        let viewport = self.attach_viewport();
+        let scale = viewport.map(|(_, _, scale)| scale).unwrap_or(1.0);
+        let gpu = if let Some(gpu) = self.gpu.take() {
+            gpu
+        } else if let Some((width, height, _)) = self.list_viewport {
+            // The session model uses the renderer's font metrics, but a list
+            // neither presents frames nor lends a surface to the device.
+            match futures::executor::block_on(Gpu::for_viewport(gpu_instance(), None, width, height)) {
+                Ok(gpu) => gpu,
+                Err(err) => {
+                    self.attach_failed(format!("preparing the listed session: {err:#}"));
+                    return;
+                }
+            }
+        } else {
+            self.attach_failed("attached without a viewport".into());
+            return;
+        };
+        let dpi = (self.platform.units_per_inch() * scale) as u32;
+        let normal_side = MOBILE_ATLAS_SIDE.min(gpu.max_texture_dimension());
+        let side = if gpu.has_surface() && !self.terminal_covered {
+            normal_side
+        } else {
+            fonts.metrics(self.attach_font_pt(), dpi)
+                .map(|m| thinkterm_web::glyphs::RenderMetrics::with_font_metrics(&m).idle_atlas_side(normal_side))
+                .unwrap_or(normal_side)
+        };
+        let glyphs = GpuTexture::new(&gpu.device, Arc::clone(&gpu.queue), side, side)
+            .map(Rc::new)
+            .and_then(|texture| {
+                GlyphCache::new(
+                    Rc::clone(&fonts),
+                    self.attach_font_pt(),
+                    dpi,
+                    texture,
+                    Rc::from(""),
+                    glyph_platform,
+                )
+            });
+        let glyphs = match glyphs {
+            Ok(g) => g,
+            Err(err) => {
+                self.gpu = self.target.as_ref().map(|_| gpu);
+                self.attach_failed(format!("glyph cache: {err:#}"));
+                return;
+            }
+        };
+        let (cw, ch) = (
+            glyphs.metrics.cell_size.width as u32,
+            glyphs.metrics.cell_size.height as u32,
+        );
+        let (cols, rows) = viewport
+            .and_then(|(width, height, _)| grid_for(width.saturating_sub(2 * cw), height, cw, ch))
+            .unwrap_or((attached.dims.cols, attached.dims.viewport_rows));
+
+        let host = Arc::new(AppHost::new(Rc::clone(&self.platform), link.clone()));
+        host.config.set_prefetch(thinkterm_web::host::Prefetch::PHONE);
+        let images = Arc::new(thinkterm_session::Lock::new(
+            thinkterm_session::images::ImageStore::default(),
+        ));
+        let remote_tab_id = Arc::new(std::sync::atomic::AtomicUsize::new(attached.tab_id));
+        let session = build_session(
+            &host,
+            &images,
+            &remote_tab_id,
+            attached.pane_id,
+            attached.dims,
+            &attached.title,
+            attached.alt_screen,
+        );
+        let app = App::new(Setup {
+            platform: Rc::clone(&self.platform),
+            link: link.clone(),
+            host: Arc::clone(&host),
+            images,
+            remote_tab_id,
+            pane: PaneCell::new(session, &attached.title),
+            gpu,
+            glyphs,
+            fonts,
+            pane_id: attached.pane_id,
+            tab_id: attached.tab_id,
+            window_id: attached.window_id,
+            workspace: attached.workspace.clone(),
+            dpr: scale,
+            cols,
+            rows,
+            font_pinned: true,
+            boot_size_pt: self.size_pt,
+            languages: vec![],
+            server_version: attached.server_version.clone(),
+        });
+        app.set_terminal_covered(self.terminal_covered);
+        if let Some(runs) = self.observed_runs.take() {
+            app.restore_observed_runs(runs, &attached.server_id);
+        }
+        host.events.set_wake(app.wake());
+        {
+            let platform = Rc::clone(&app.platform);
+            host.events.set_bell(Rc::new(move |_| platform.bell()));
+        }
+        {
+            let app = Rc::clone(&app);
+            link.set_push_handler(Box::new(move |pdu| app.on_push(pdu)));
+        }
+        {
+            let app = Rc::clone(&app);
+            link.set_close_handler(Box::new(move |reason| app.on_close(reason)));
+        }
+        {
+            // Inside the App's own call: only noted here, the views are
+            // made between commands (`publish_views`).
+            let dirty = Rc::clone(&self.views_dirty);
+            let agents = Rc::clone(&self.agents_dirty);
+            app.set_on_change(Rc::new(move || {
+                dirty.set(true);
+                agents.set(true);
+            }));
+        }
+        if !self.platform.shown() {
+            // Made behind the screen (a reconnect while the app is in the
+            // background): it looks at nothing until it is shown.
+            app.visibility_changed(false);
+        }
+        app.composing(self.composing);
+        for (key, value) in &self.settings {
+            if let Err(err) = app.set_setting(key, value) {
+                self.notify.on_log(format!("setting {key}: {err}"));
+            }
+        }
+        if let Some(scheme) = self.palette.clone() {
+            Self::apply_palette(&app, &self.notify, Some(&scheme));
+        }
+        if self.fallback.is_some() {
+            Self::apply_fallback(&app, &self.notify, self.fallback.as_ref());
+        }
+        // The server's scheme from the connection before, on this server,
+        // until it says it again: not this phone's own for a frame.
+        if let Some((_, palette)) = self.server_palette.clone().filter(|(server, _)| *server == attached.server_id) {
+            app.assume_server_palette(palette);
+        }
+        // Made off screen, it told the server no scheme it was given. A new
+        // connection holds no scheme of before to undo: the desktop's is
+        // its own already.
+        self.palette_untold = (self.palette.is_some() || self.fallback.is_some()) && !self.platform.shown();
+        if let Err(err) = app.set_tab_icons(&self.icons.json()) {
+            self.notify.on_log(format!("tab icons: {err}"));
+        }
+        // The tab the App before zoomed for want of room, on this server.
+        if let Some((_, zoomed)) = self.one_pane_zoomed.take().filter(|(server, _)| *server == attached.server_id) {
+            app.keep_one_pane_zoomed(zoomed);
+        }
+        app.set_wants_repos(self.repos_wanted);
+        app.fetch_tree();
+        app.hide_status();
+        app.refresh_layout();
+        self.layout_polled = Instant::now();
+        app.resize();
+        app.request_frame();
+        self.notify.on_log(format!(
+            "attached to pane {} in tab {} on {} ({cols}x{rows}), server {}",
+            attached.pane_id, attached.tab_id, attached.server_version, attached.server_id
+        ));
+        self.app = Some(app);
+        self.resume_chat();
+        if self.target.is_none() || self.terminal_covered {
+            self.finish_idle_uploads();
+        }
+        self.views_dirty.set(true);
+        self.redial_at = None;
+        self.redial_tries = 0;
+        self.redial_wait = REDIAL_FIRST;
+        self.conn = Conn::Ready;
+        self.set_status(&format!("pane {} · {}", attached.pane_id, attached.title));
+    }
+
+    // ----- surface -----
+
+    fn attach(&mut self, layer: usize, width: u32, height: u32, scale: f64) -> Result<u64> {
+        if self.target.is_some() {
+            anyhow::bail!("a surface is already attached; detach it first");
+        }
+        let surface = self.surface_from_layer(layer)?;
+        match (&self.app, &mut self.gpu) {
+            (Some(app), _) => {
+                app.with_gpu(|g| g.attach_surface(surface, width, height))?;
+                if self.platform.shown() && !self.terminal_covered {
+                    app.fit_mobile_atlases(true, MOBILE_ATLAS_SIDE);
+                }
+            }
+            (None, Some(gpu)) => gpu.attach_surface(surface, width, height)?,
+            (None, None) => {
+                let gpu = futures::executor::block_on(Gpu::for_viewport(
+                    gpu_instance(),
+                    Some(surface),
+                    width,
+                    height,
+                ))?;
+                let info = gpu.adapter_info.name.clone();
+                self.gpu = Some(gpu);
+                self.notify.on_log(format!("gpu ready: {info}"));
+            }
+        }
+        self.platform.set_viewport(width, height, scale);
+        self.gpu_poll_at = None;
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        self.target = Some(Target {
+            generation,
+            layer,
+            width,
+            height,
+            scale,
+        });
+        self.stats.attaches += 1;
+        self.stats.generation = generation;
+        self.stats.width = width;
+        self.stats.height = height;
+        self.stats.scale = scale;
+        self.notify.on_log(format!(
+            "attached generation {generation}: {width}x{height} @{scale}"
+        ));
+        if let Some(app) = self.app.clone() {
+            app.resize();
+            app.request_frame();
+        } else if matches!(self.conn, Conn::Attaching) && self.link.is_some() {
+            // The transport was up before the surface: a fast loopback
+            // dial beats the first layout. The attach waited for this.
+            self.start_attach();
+        } else {
+            self.request_frame();
+        }
+        Ok(generation)
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn surface_from_layer(&self, layer: usize) -> Result<wgpu::Surface<'static>> {
+        if layer == 0 {
+            anyhow::bail!("null layer");
+        }
+        // SAFETY: the shell passes an unretained CAMetalLayer pointer and
+        // guarantees the layer outlives the surface: it calls
+        // `detach_surface` -- which drops this surface before returning --
+        // ahead of releasing the layer.
+        unsafe {
+            gpu_instance()
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
+                    layer as *mut std::ffi::c_void,
+                ))
+        }
+        .context("creating the Metal surface")
+    }
+
+    /// `layer` is an `ANativeWindow*` the shell took from its Surface
+    /// (`NativeWindow.fromSurface`), which it keeps alive until after
+    /// `detach_surface`.
+    #[cfg(target_os = "android")]
+    fn surface_from_layer(&self, layer: usize) -> Result<wgpu::Surface<'static>> {
+        use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
+        let Some(window) = std::ptr::NonNull::new(layer as *mut std::ffi::c_void) else {
+            anyhow::bail!("null window");
+        };
+        // SAFETY: the shell guarantees the window outlives the surface,
+        // dropping it only after `detach_surface` returned.
+        unsafe {
+            gpu_instance().create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle: RawDisplayHandle::Android(AndroidDisplayHandle::new()),
+                raw_window_handle: RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(window)),
+            })
+        }
+        .context("creating the Vulkan surface")
+    }
+
+    #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+    fn surface_from_layer(&self, _layer: usize) -> Result<wgpu::Surface<'static>> {
+        anyhow::bail!("no surface source on this platform yet")
+    }
+
+    fn resize(&mut self, generation: u64, width: u32, height: u32, scale: f64) {
+        let Some(target) = self.target.as_mut() else {
+            return;
+        };
+        if target.generation != generation {
+            self.notify.on_log(format!(
+                "resize for stale generation {generation} ignored (current {})",
+                target.generation
+            ));
+            return;
+        }
+        let (width, height) = (width.max(1), height.max(1));
+        if (width, height, scale) == (target.width, target.height, target.scale) {
+            return;
+        }
+        target.width = width;
+        target.height = height;
+        target.scale = scale;
+        self.platform.set_viewport(width, height, scale);
+        self.stats.resizes += 1;
+        self.stats.width = width;
+        self.stats.height = height;
+        self.stats.scale = scale;
+        if let Some(app) = self.app.clone() {
+            app.resize();
+        } else if let Some(gpu) = self.gpu.as_mut() {
+            gpu.resize(width, height);
+            self.request_frame();
+        }
+    }
+
+    fn detach(&mut self, generation: u64) {
+        match self.target.take() {
+            Some(target) if target.generation == generation => {
+                if let Some(app) = &self.app {
+                    app.detach_surface();
+                } else if let Some(gpu) = self.gpu.as_mut() {
+                    gpu.detach_surface();
+                }
+                if self.app.is_none() && self.link.is_none() {
+                    self.gpu = None;
+                }
+                self.finish_idle_uploads();
+                self.stats.detaches += 1;
+                self.notify
+                    .on_log(format!("detached generation {generation}"));
+            }
+            Some(target) => {
+                let current = target.generation;
+                self.target = Some(target);
+                self.notify.on_log(format!(
+                    "detach for stale generation {generation} ignored (current {current})"
+                ));
+            }
+            None => self
+                .notify
+                .on_log(format!("detach {generation}: nothing attached")),
+        }
+    }
+
+    fn finish_idle_uploads(&mut self) {
+        let submit = |gpu: &mut Gpu| { gpu.queue.submit([]); };
+        if let Some(app) = &self.app {
+            app.with_gpu(submit);
+        } else if let Some(gpu) = &mut self.gpu {
+            submit(gpu);
+        } else {
+            return;
+        }
+        self.gpu_poll_at = Some(Instant::now());
+        self.poll_idle_gpu();
+    }
+
+    fn poll_idle_gpu(&mut self) {
+        if !self.gpu_poll_at.is_some_and(|at| Instant::now() >= at) { return; }
+        let busy = |gpu: &mut Gpu| gpu.device.poll(wgpu::PollType::Poll)
+            .is_ok_and(|status| !status.is_queue_empty());
+        let pending = if let Some(app) = &self.app {
+            app.with_gpu(busy)
+        } else {
+            self.gpu.as_mut().is_some_and(busy)
+        };
+        self.gpu_poll_at = pending.then(|| Instant::now() + Duration::from_millis(32));
+    }
+
+    // ----- frames -----
+
+    fn render(&mut self) {
+        let started = Instant::now();
+        if self.app.is_some() {
+            if self.platform.run_frame() && !self.terminal_covered {
+                self.stats.frames += 1;
+                #[cfg(target_os = "ios")]
+                crate::performance::record(&crate::performance::FRAMES, 1);
+                self.stats.last_frame_us = started.elapsed().as_micros();
+                // Output changes the rows without changing a view.
+                self.screen_dirty = true;
+            }
+            return;
+        }
+        // No App yet: a bare ground, so the surface path can be seen
+        // working without drawing anything that looks like content.
+        self.platform.run_frame();
+        if self.terminal_covered { return; }
+        let (Some(_), Some(gpu)) = (self.target.as_ref(), self.gpu.as_mut()) else {
+            return;
+        };
+        if let Err(err) = gpu.draw_batches(&[], [0.07, 0.07, 0.09, 1.0], 0) {
+            self.fail(format!("render: {err:#}"));
+            return;
+        }
+        self.stats.frames += 1;
+        #[cfg(target_os = "ios")]
+        crate::performance::record(&crate::performance::FRAMES, 1);
+        self.stats.last_frame_us = started.elapsed().as_micros();
+    }
+
+    fn stats_json(&self) -> String {
+        let s = &self.stats;
+        let layout = self
+            .app
+            .as_ref()
+            .map(|a| a.layout_view())
+            .unwrap_or_else(|| "null".into());
+        let (image_texture_bytes, image_decoded_bytes) = self.app.as_ref()
+            .map_or((0, 0), |app| app.image_cache_bytes());
+        // The App's own grid is in its layout JSON as "canvas":[cols,rows].
+        let grid = layout
+            .split("\"canvas\":[")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .map(|cr| cr.replace(',', "x"))
+            .unwrap_or_default();
+        format!(
+            "{{\"attached\":{},\"generation\":{},\"size\":\"{}x{}@{}\",\"attaches\":{},\"detaches\":{},\"resizes\":{},\"frames\":{},\"frames_requested\":{},\"last_frame_us\":{},\"phase\":{},\"animating\":{},\"errors\":{},\"last_error\":{:?},\"conn\":{:?},\"grid\":{:?},\"bytes_in\":{},\"inputs_sent\":{},\"composing\":{},\"cached_chats\":{},\"glyph_atlas_side\":{},\"image_texture_bytes\":{},\"image_decoded_bytes\":{},\"layout\":{}}}",
+            self.target.is_some(),
+            s.generation,
+            s.width,
+            s.height,
+            s.scale,
+            s.attaches,
+            s.detaches,
+            s.resizes,
+            s.frames,
+            s.frames_requested,
+            s.last_frame_us,
+            s.phase,
+            self.animating,
+            s.errors,
+            s.last_error,
+            format!("{:?}", self.conn),
+            grid,
+            s.bytes_in,
+            s.inputs_sent,
+            self.composing,
+            self.chats_kept.len(),
+            self.app.as_ref().map_or(0, |app| app.glyph_atlas_side()),
+            image_texture_bytes,
+            image_decoded_bytes,
+            layout,
+        )
+    }
+}
+
+fn json<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_else(|err| format!("{{\"error\":{:?}}}", err.to_string()))
+}
+
+
+/// What the phone says when the host's ThinkTerm is another release, on
+/// the first connection and on a reconnect (`MobilePlatform`). The two
+/// speak one protocol version only, so one of them has to move to the
+/// other's release; the numbers only go up, so they say which. An iPhone
+/// gets the app from TestFlight.
+pub(crate) fn mismatch_text(mismatch: &ProtocolMismatch) -> String {
+    let host = &mismatch.server_version;
+    if mismatch.theirs > mismatch.ours {
+        let update = if cfg!(target_os = "ios") {
+            "Update the app in TestFlight to the same release"
+        } else {
+            "Update the app to the same release"
+        };
+        format!("the host runs a newer ThinkTerm ({host}) than this app. {update}.")
+    } else {
+        format!(
+            "the host runs an older ThinkTerm ({host}) than this app. Update ThinkTerm on the host to the app's release."
+        )
+    }
+}
+
+/// Two numbers from the install's id (FNV-1a over it, twice), for the
+/// client identity's epoch and id fields.
+fn stable_identity(device_id: &str) -> (u64, usize) {
+    fn fnv(bytes: &[u8], seed: u64) -> u64 {
+        let mut h = seed ^ 0xcbf2_9ce4_8422_2325;
+        for b in bytes {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+    let epoch = fnv(device_id.as_bytes(), 0) & 0xffff_ffff;
+    let id = (fnv(device_id.as_bytes(), 0x9e37_79b9_7f4a_7c15) & 0x7fff_ffff) as usize;
+    (epoch, id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Says nothing, and counts `on_change`.
+    struct QuietNotify {
+        changes: Arc<std::sync::atomic::AtomicUsize>,
+        publications: Option<Sender<(String, String)>>,
+    }
+
+    impl Notify for QuietNotify {
+        fn on_frame_needed(&self) {}
+        fn on_status(&self, _: String) {}
+        fn on_log(&self, _: String) {}
+        fn on_title(&self, _: String) {}
+        fn on_change(&self) {
+            self.changes.fetch_add(1, Ordering::Relaxed);
+        }
+        fn on_clipboard(&self, _: String) {}
+        fn on_focus_input(&self) {}
+        fn on_ime_anchor(&self, _: f64, _: f64, _: f64, _: f64) {}
+        fn on_host_key_required(&self, _: String, _: String, _: bool, _: String) {}
+        fn on_published(&self, key: String, value: String) {
+            if let Some(sent) = &self.publications {
+                sent.send((key, value)).unwrap();
+            }
+        }
+        fn on_bell(&self) {}
+        fn on_preview(&self, _: u32, _: String) {}
+    }
+
+    fn state() -> State {
+        state_with(&Arc::default(), true)
+    }
+
+    fn chat_link(state: &mut State) -> tokio::sync::mpsc::UnboundedReceiver<crate::ssh::Out> {
+        let (link, wire) = crate::link::test_link_open();
+        link.lease_mut().server_id = Some("server-a".into());
+        state.link = Some(link);
+        wire
+    }
+
+    fn state_with(changes: &Arc<std::sync::atomic::AtomicUsize>, views_read: bool) -> State {
+        let (tx, _) = std::sync::mpsc::channel();
+        State::new(
+            tx,
+            Box::new(QuietNotify { changes: Arc::clone(changes), publications: None }),
+            Arc::new(Mutex::new(Published::default())),
+            Arc::new(AtomicBool::new(views_read)),
+            Arc::new(icons::Shown::new(icons::catalog())),
+        )
+    }
+
+    #[test]
+    fn a_protocol_mismatch_says_which_side_to_update() {
+        let mismatch = |theirs| ProtocolMismatch {
+            ours: 89,
+            theirs,
+            server_version: "0.5.2".into(),
+        };
+        let newer = mismatch_text(&mismatch(90));
+        assert!(newer.contains("newer ThinkTerm (0.5.2)"), "{newer}");
+        assert!(newer.contains("Update the app"), "{newer}");
+        let older = mismatch_text(&mismatch(88));
+        assert!(older.contains("older ThinkTerm (0.5.2)"), "{older}");
+        assert!(older.contains("on the host"), "{older}");
+
+        // Through anyhow, as the handshake returns it.
+        let err: anyhow::Error = mismatch(90).into();
+        let err = err.context("attach");
+        assert!(err.downcast_ref::<ProtocolMismatch>().is_some());
+    }
+
+    #[test]
+    fn views_go_out_once_a_frame_and_only_after_a_change() {
+        let changes = Arc::default();
+        let mut state = state_with(&changes, true);
+        state.views_dirty.set(false);
+        state.views_made = Instant::now() - VIEWS_EVERY;
+        state.publish_views();
+        assert_eq!(state.published.lock().unwrap().views.revision, 0, "nothing changed");
+
+        state.views_dirty.set(true);
+        state.views_made = Instant::now();
+        state.publish_views();
+        assert_eq!(state.published.lock().unwrap().views.revision, 0, "a frame has not passed");
+
+        state.views_made = Instant::now() - VIEWS_EVERY;
+        state.publish_views();
+        let views = state.published.lock().unwrap().views.clone();
+        assert_eq!(views.revision, 1);
+        assert_eq!(views.tabs, "null", "no App, no views");
+        assert!(!state.views_dirty.get());
+        assert_eq!(changes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn views_wait_while_the_terminal_is_off_screen() {
+        let changes = Arc::default();
+        let mut state = state_with(&changes, true);
+        state.platform.set_shown(false);
+        state.views_dirty.set(true);
+        state.views_made = Instant::now() - VIEWS_EVERY;
+        state.publish_views();
+        assert_eq!(state.published.lock().unwrap().views.revision, 0, "none made off screen");
+        assert!(state.views_dirty.get(), "the change waits");
+        assert!(state.wait(Instant::now()) >= Duration::from_secs(60), "and the loop sleeps meanwhile");
+
+        state.platform.set_shown(true);
+        assert_eq!(state.wait(Instant::now()), Duration::ZERO, "owed once it is back");
+        state.publish_views();
+        assert_eq!(state.published.lock().unwrap().views.revision, 1, "made once it is back");
+    }
+
+    #[test]
+    fn a_list_of_its_threads_keeps_the_views_current_off_screen() {
+        let changes = Arc::default();
+        let mut state = state_with(&changes, true);
+        state.platform.set_shown(false);
+        state.views_dirty.set(false);
+        state.handle(Cmd::ListViews(true, None));
+        assert!(state.views_dirty.get(), "what changed unseen is made as the list comes up");
+        state.views_made = Instant::now() - VIEWS_EVERY;
+        assert_eq!(state.wait(Instant::now()), Duration::ZERO);
+        state.publish_views();
+        assert_eq!(state.published.lock().unwrap().views.revision, 1, "made with the terminal off screen");
+        // The rows are the terminal's: none are made for a list.
+        state.screen_wanted = true;
+        state.screen_dirty = true;
+        state.publish_views();
+        assert!(!state.screen_dirty);
+        assert_eq!(state.published.lock().unwrap().screen_revision, 0);
+
+        state.handle(Cmd::ListViews(false, None));
+        state.views_dirty.set(true);
+        state.views_made = Instant::now() - VIEWS_EVERY;
+        state.publish_views();
+        assert_eq!(state.published.lock().unwrap().views.revision, 1, "and wait again once the list is gone");
+    }
+
+    #[test]
+    fn layout_poll_follows_the_visible_screen() {
+        let mut state = state();
+        let now = Instant::now();
+        assert_eq!(state.next_layout_poll(), None);
+        state.conn = Conn::Ready;
+        state.layout_polled = now;
+        assert_eq!(state.next_layout_poll(), Some(now + Duration::from_secs(5)));
+        state.handle(Cmd::SetShown(false));
+        assert_eq!(state.next_layout_poll(), None);
+        state.handle(Cmd::ListViews(true, None));
+        let listed_at = state.layout_polled;
+        assert!(listed_at >= now);
+        assert_eq!(state.next_layout_poll(), Some(listed_at + Duration::from_secs(30)));
+        state.handle(Cmd::ListViews(true, None));
+        assert_eq!(state.layout_polled, listed_at, "another reader doesn't start another query");
+        state.link_down = true;
+        assert_eq!(state.next_layout_poll(), None);
+        state.link_down = false;
+        state.handle(Cmd::SetShown(true));
+        assert_eq!(state.next_layout_poll(), Some(state.layout_polled + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn an_unlisted_session_wakes_to_expire_its_chat_and_channel() {
+        let mut state = state();
+        state.platform.set_shown(false);
+        let left = Instant::now();
+        state.chats_kept.push(KeptChat {
+            pane: 3, agent: "pi".into(), server: None, left, model: ChatModel::new(3, "pi"),
+            channel: Some((1, left)),
+        });
+        assert_eq!(state.wait(left), CHANNEL_KEPT_FOR);
+        assert_eq!(state.wait(left + CHANNEL_KEPT_FOR), Duration::ZERO);
+        state.forget_kept_channels();
+        assert_eq!(state.wait(left), CHAT_KEPT_FOR);
+        assert_eq!(state.wait(left + CHAT_KEPT_FOR), Duration::ZERO);
+    }
+
+    #[test]
+    fn soul_uses_the_binding_shown_by_the_shell_and_revalidates_on_reopen() {
+        use crate::ssh::Out;
+        use thinkterm_agent_chat::Ev;
+        let mut state = state();
+        let mut wire = chat_link(&mut state);
+        let open = || ChatCmd::Open { pane: 9, agent: "soul".into(), subscription: None };
+        state.chat_cmd(open());
+        let bind = |state: &mut State, id: &str| {
+            let model = &mut state.chat.as_mut().unwrap().model;
+            model.apply(Ev::Binding { id: id.into(), session_key: Some(id.into()) });
+            model.apply(Ev::Hello { protocol: 3, agent: "soul".into(), title: None, guessed: false });
+        };
+        let (published, publications) = std::sync::mpsc::channel();
+        state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(published) });
+        bind(&mut state, "A");
+        bind(&mut state, "B");
+        let send = |state: &mut State, id: &str| {
+            state.handle(Cmd::ChatSubmit {
+                request: id.into(), binding: id.into(), text: id.into(), attachments: vec![],
+            });
+        };
+        send(&mut state, "A");
+        send(&mut state, "B");
+        let mut sent = Vec::new();
+        while let Ok(message) = wire.try_recv() {
+            if let Out::ChatLine { line, .. } = message {
+                sent.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
+            }
+        }
+        assert_eq!(sent, [serde_json::json!({"binding":"B","request":"B","op":"send","text":"B"})]);
+        let receipts = || publications.try_iter().filter(|(key, _)| key == "chat_submission")
+            .map(|(_, value)| serde_json::from_str::<serde_json::Value>(&value).unwrap()).collect::<Vec<_>>();
+        assert_eq!(receipts(), [serde_json::json!({"request":"A","accepted":false})]);
+        let generation = state.chat.as_ref().unwrap().generation;
+        let receipt = |state: &mut State, id: &str| {
+            state.on_net(state.link_serial, 0, Net::ChatLine { generation, line: serde_json::json!({
+                "ev":"submission","request":id,"accepted":true
+            }).to_string() });
+        };
+        receipt(&mut state, "A");
+        assert!(receipts().is_empty());
+        receipt(&mut state, "B");
+        assert_eq!(receipts(), [serde_json::json!({"request":"B","accepted":true})]);
+        // One gone towards the host with no answer when the chat closes:
+        // it may have got there, and comes back said so.
+        send(&mut state, "B");
+        state.chat_cmd(ChatCmd::Close);
+        assert_eq!(receipts(), [serde_json::json!({"request":"B","accepted":false,"maybe_sent":true})]);
+        assert!(state.chats_kept.is_empty());
+        state.chat_cmd(open());
+        assert!(state.chat.as_ref().unwrap().model.binding().is_none());
+    }
+
+    #[test]
+    fn a_lost_chat_channel_releases_its_submission_before_the_next_send() {
+        use thinkterm_agent_chat::Ev;
+        let mut state = state();
+        let _wire = chat_link(&mut state);
+        state.chat_cmd(ChatCmd::Open { pane: 9, agent: "soul".into(), subscription: None });
+        let (published, publications) = std::sync::mpsc::channel();
+        state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(published) });
+        let deliver = |state: &mut State, serial, generation, event: Ev| {
+            state.on_net(serial, 0, Net::ChatLine { generation, line: serde_json::to_string(&event).unwrap() });
+        };
+        let submit = |state: &mut State, id: &str| {
+            let serial = state.link_serial;
+            let generation = state.chat.as_ref().unwrap().generation;
+            deliver(state, serial, generation, Ev::Binding { id: "session".into(), session_key: Some("session".into()) });
+            deliver(state, serial, generation, Ev::Hello { protocol: 3, agent: "soul".into(), title: None, guessed: false });
+            state.handle(Cmd::ChatSubmit { request: id.into(), binding: "session".into(), text: id.into(), attachments: vec![] });
+            assert_eq!(state.pending_submission.as_deref(), Some(id));
+            (serial, generation)
+        };
+        let receipts = || publications.try_iter().filter(|(key, _)| key == "chat_submission")
+            .map(|(_, value)| serde_json::from_str::<serde_json::Value>(&value).unwrap()).collect::<Vec<_>>();
+        let unanswered = |id: &str| serde_json::json!({"request":id,"accepted":false,"maybe_sent":true});
+        let accepted = |id: &str| Ev::Submission { request: id.into(), accepted: true };
+
+        let (old_serial, old_channel) = submit(&mut state, "first");
+        state.handle(Cmd::Disconnect);
+        assert_eq!(receipts(), [unanswered("first")]);
+        let _new_wire = chat_link(&mut state);
+        state.resume_chat();
+        let (serial, channel) = submit(&mut state, "second");
+        deliver(&mut state, old_serial, old_channel, accepted("first"));
+        assert!(receipts().is_empty());
+
+        state.chat_cut("transport closed");
+        assert_eq!(receipts(), [unanswered("second")]);
+        state.resume_chat();
+        submit(&mut state, "third");
+        deliver(&mut state, serial, channel, accepted("second"));
+        assert!(receipts().is_empty());
+        state.resume_chat(); // Replace the chat channel even if the SSH link stayed up.
+        assert_eq!(receipts(), [unanswered("third")]);
+        let (serial, channel) = submit(&mut state, "fourth");
+        deliver(&mut state, serial, channel, accepted("fourth"));
+        state.handle(Cmd::Disconnect);
+        assert_eq!(receipts(), [serde_json::json!({"request":"fourth","accepted":true})]);
+    }
+
+    #[test]
+    fn streamed_replies_coalesce_and_resync_on_the_current_subscription() {
+        use serde_json::{json, Value};
+        let mut state = state();
+        let _commands = chat_link(&mut state);
+        let (sent, publications) = std::sync::mpsc::channel();
+        state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(sent) });
+        let receive = |key: &str| {
+            let (actual, json) = publications.try_recv().expect("a publication");
+            assert_eq!(actual, key);
+            serde_json::from_str::<Value>(&json).unwrap()
+        };
+        let line = |state: &mut State, line: Value| {
+            // Hold the entire batch until the test advances the publication deadline.
+            state.chat_made = Instant::now() + CHAT_EVERY;
+            let generation = state.chat.as_ref().unwrap().generation;
+            state.on_net(state.link_serial, 0, Net::ChatLine { generation, line: line.to_string() });
+        };
+        let flush = |state: &mut State| {
+            state.chat_made = Instant::now() - CHAT_EVERY;
+            state.publish_chat_owed();
+        };
+        let chunk = |text: &str, partial| json!({"ev":"item","item":{"kind":"text","id":"a","text":text},"partial":partial});
+        state.chat_cmd(ChatCmd::Open { pane: 3, agent: "pi".into(), subscription: Some(7) });
+        assert_eq!(receive("chat_snapshot")["revision"], 1);
+        line(&mut state, json!({"ev":"history","items":[{"kind":"user","id":"u","text":"question"}],"reset":true}));
+        line(&mut state, json!({"ev":"state","state":"working"}));
+        line(&mut state, chunk("first", true));
+        line(&mut state, chunk("first word", true));
+        flush(&mut state);
+        let snapshot = receive("chat_snapshot");
+        assert_eq!(snapshot["value"]["rows"].as_array().unwrap().len(), 2);
+        let mut reconstructed = snapshot["value"].clone();
+        line(&mut state, chunk("first word and", true));
+        line(&mut state, chunk("first word and **more**", true));
+        flush(&mut state);
+        let update = receive("chat_reply");
+        assert_eq!(update["subscription"], 7);
+        assert_eq!(update["revision"], 3);
+        assert_eq!(update["value"]["writing"], true);
+        reconstructed["rows"][1] = update["value"]["row"].clone();
+        let current = |s: &State| serde_json::to_value(s.chat.as_ref().unwrap().model.view()).unwrap();
+        assert_eq!(reconstructed, current(&state));
+        line(&mut state, chunk("finished", false));
+        flush(&mut state);
+        assert_eq!(receive("chat_reply")["value"]["writing"], false);
+        line(&mut state, chunk("updated", true));
+        line(&mut state, json!({"ev":"state","state":"idle"}));
+        flush(&mut state);
+        assert_eq!(receive("chat_snapshot")["value"], current(&state));
+        state.chat_cmd(ChatCmd::Open { pane: 3, agent: "pi".into(), subscription: Some(8) });
+        let reopened = receive("chat_snapshot");
+        assert_eq!(reopened["revision"], 1);
+        assert_eq!(reopened["subscription"], 8);
+        state.chat_cmd(ChatCmd::Snapshot(7));
+        assert!(publications.try_recv().is_err());
+        state.chat_cmd(ChatCmd::Snapshot(8));
+        let resync = receive("chat_snapshot");
+        assert_eq!(resync["revision"], 2);
+        assert_eq!(resync["value"], current(&state));
+    }
+
+    #[test]
+    fn a_chat_cut_off_opens_again_by_itself_and_one_left_is_kept() {
+        use thinkterm_agent_chat::{Ev, Item, Need};
+        let mut state = state();
+        let view = |state: &State| state.chat.as_ref().unwrap().model.view();
+        // With no connection that comes back by itself: cut off, a tap away.
+        state.chat_cmd(ChatCmd::Open {
+            pane: 3,
+            agent: "pi".into(),
+            subscription: None,
+        });
+        assert_eq!(view(&state).state, "problem");
+        let model = &mut state.chat.as_mut().unwrap().model;
+        model.apply(Ev::Hello {
+            protocol: 2,
+            agent: "pi".into(),
+            title: None,
+            guessed: false,
+        });
+        model.apply(Ev::History {
+            items: vec![Item::Text {
+                id: "a".into(),
+                text: "hi".into(),
+            }],
+            more: false,
+            reset: true,
+        });
+
+        // The channel ended by itself: reconnecting, and opened again after
+        // a wait that grows.
+        state.chat_ended(false, "the channel closed");
+        assert_eq!((view(&state).state, view(&state).rows.len()), ("connecting", 1));
+        assert!(view(&state).problem.is_none());
+        assert!(state.chat_redial_at.is_some());
+        assert_eq!((state.chat_redial_tries, state.chat_redial_wait), (1, CHAT_REDIAL_FIRST * 2));
+        // Tried enough: said so, with a way to try again.
+        state.chat_redial_tries = CHAT_REDIAL_TRIES;
+        state.chat_ended(false, "the channel closed");
+        assert_eq!(view(&state).state, "problem");
+        assert!(state.chat_redial_at.is_none());
+        // What its bridge said is wrong is not tried again.
+        state.chat_redial_reset();
+        state.chat.as_mut().unwrap().model.apply(Ev::Error {
+            need: Some(Need::NotHere),
+            message: String::new(),
+            can_load: false,
+        });
+        state.chat_ended(false, "the channel closed");
+        assert!(state.chat_redial_at.is_none());
+
+        // Left and opened again: what it held is on show at once.
+        state.chat_cmd(ChatCmd::Close);
+        assert_eq!(state.chats_kept.len(), 1);
+        state.chat_cmd(ChatCmd::Open {
+            pane: 3,
+            agent: "pi".into(),
+            subscription: None,
+        });
+        assert_eq!(view(&state).rows.len(), 1);
+        assert!(state.chats_kept.is_empty());
+        // Not another agent in the same pane, nor one left too long ago.
+        state.chat_cmd(ChatCmd::Close);
+        state.chat_cmd(ChatCmd::Open {
+            pane: 3,
+            agent: "codex".into(),
+            subscription: None,
+        });
+        assert!(view(&state).rows.is_empty());
+        state.chat_cmd(ChatCmd::Close);
+        assert_eq!(state.chats_kept.len(), 1, "one kept for a pane: the latest");
+        // (A clock that started less than that ago has no such instant.)
+        if let Some(long_ago) = state.chats_kept[0].left.checked_sub(CHAT_KEPT_FOR) {
+            state.chats_kept[0].left = long_ago;
+            state.chat_cmd(ChatCmd::Open {
+                pane: 3,
+                agent: "codex".into(),
+                subscription: None,
+            });
+            assert!(state.chats_kept.is_empty());
+        }
+    }
+
+    #[test]
+    fn reopening_chat_waits_for_the_mux_and_rejects_a_reused_pane_number() {
+        use crate::ssh::Out;
+        let mut state = state();
+        let mut wire = chat_link(&mut state);
+        let (sent, publications) = std::sync::mpsc::channel();
+        state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(sent) });
+        state.chat_cmd(ChatCmd::Open { pane: 9, agent: "pi".into(), subscription: Some(4) });
+        let original = state.chat.as_ref().unwrap().generation;
+        assert_eq!(state.chat.as_ref().unwrap().server.as_deref(), Some("server-a"));
+
+        state.conn = Conn::Attaching;
+        state.on_net(state.link_serial, 0, Net::Connected { via: None });
+        state.chat_cmd(ChatCmd::Retry);
+        assert_eq!(state.chat.as_ref().unwrap().generation, original);
+        state.conn = Conn::Ready;
+        state.resume_chat();
+        assert!(state.chat.as_ref().unwrap().generation > original);
+
+        while wire.try_recv().is_ok() {}
+        state.link.as_ref().unwrap().lease_mut().server_id = Some("server-b".into());
+        state.resume_chat();
+        assert!(state.chat.is_none());
+        assert!(publications.try_iter().any(|(key, value)| key == "chat_closed" && value == "4"));
+        assert!(!std::iter::from_fn(|| wire.try_recv().ok()).any(|out| matches!(out, Out::ChatOpen { .. })));
+    }
+
+    #[test]
+    fn switching_chat_refreshes_sidebar_selection_without_a_terminal_event() {
+        let mut state = state();
+        for pane in [3, 4] {
+            state.views_dirty.set(false);
+            state.chat_cmd(ChatCmd::Open { pane, agent: "pi".into(), subscription: Some(pane.into()) });
+            assert!(state.views_dirty.get());
+            assert_eq!(state.chat.as_ref().unwrap().pane, pane);
+        }
+        state.views_dirty.set(false);
+        state.chat_cmd(ChatCmd::Close);
+        assert!(state.views_dirty.get());
+        assert!(state.chat.is_none());
+    }
+
+    #[test]
+    fn a_chat_left_keeps_its_channel_a_while_and_comes_back_on_it() {
+        use crate::ssh::Out;
+        use thinkterm_agent_chat::Ev;
+        let mut state = state();
+        let mut sent = chat_link(&mut state);
+        let mut out = || {
+            let mut all = Vec::new();
+            while let Ok(one) = sent.try_recv() {
+                all.push(match one {
+                    Out::ChatOpen { pane, generation } => format!("open {pane} #{generation}"),
+                    Out::ChatClose(generation) => format!("close #{generation}"),
+                    Out::ChatLine { generation, .. } => format!("line #{generation}"),
+                    _ => continue,
+                });
+            }
+            all
+        };
+        let hello = || Ev::Hello {
+            protocol: 2,
+            agent: "pi".into(),
+            title: None,
+            guessed: false,
+        };
+        state.chat_cmd(ChatCmd::Open { pane: 3, agent: "pi".into(), subscription: None });
+        assert_eq!(out(), ["open 3 #1"]);
+        state.chat.as_mut().unwrap().model.apply(hello());
+        state.chat.as_mut().unwrap().model.apply(Ev::History {
+            items: Vec::new(),
+            more: false,
+            reset: true,
+        });
+        // Another chat: the one left keeps its channel, its lines taken in.
+        state.chat_cmd(ChatCmd::Open { pane: 4, agent: "pi".into(), subscription: None });
+        assert_eq!(out(), ["open 4 #2"]);
+        assert_eq!(state.chats_kept[0].channel.map(|(generation, _)| generation), Some(1));
+        // Back to it: on the same channel, nothing opened again.
+        state.chat_cmd(ChatCmd::Open { pane: 3, agent: "pi".into(), subscription: None });
+        let chat = state.chat.as_ref().unwrap();
+        assert_eq!((chat.pane, chat.generation), (3, 1));
+        assert_eq!(chat.model.view().state, "idle", "connected, as it was");
+        // Pane 4's never got to its agent: its channel closed as it was left.
+        assert_eq!(out(), ["close #2"]);
+        assert!(state.chats_kept.iter().all(|kept| kept.channel.is_none()));
+        // Left long enough: its channel closes, and opened again it opens anew.
+        state.chat_cmd(ChatCmd::Close);
+        assert!(out().is_empty());
+        let kept = state.chats_kept.iter_mut().find(|kept| kept.pane == 3).unwrap();
+        if let Some(long_ago) = kept.left.checked_sub(CHANNEL_KEPT_FOR) {
+            kept.left = long_ago;
+            state.expire_kept_chats();
+            assert_eq!(out(), ["close #1"]);
+            state.chat_cmd(ChatCmd::Open { pane: 3, agent: "pi".into(), subscription: None });
+            assert_eq!(out(), ["open 3 #3"]);
+        }
+        // A connection gone takes the kept channels with it.
+        state.chat.as_mut().unwrap().model.apply(hello());
+        state.chat_cmd(ChatCmd::Close);
+        assert!(state.chats_kept.iter().any(|kept| kept.channel.is_some()));
+        state.forget_kept_channels();
+        assert!(state.chats_kept.iter().all(|kept| kept.channel.is_none()));
+    }
+
+    #[test]
+    fn a_dial_that_failed_is_made_again_unless_it_would_fail_again() {
+        let mut state = state();
+        state.redialing = true;
+        state.ssh = Some(SshParams {
+            request_id: String::new(),
+            host: "h".into(),
+            port: 22,
+            user: "u".into(),
+            auth: crate::ssh::Auth::Password(String::new()),
+            known_host: Some("SHA256:old".into()),
+            remote_command: String::new(),
+            keepalive_secs: 0,
+            jump: None,
+            other_addresses: Vec::new(),
+        });
+        state.conn = Conn::Disconnected("connection refused".into());
+        assert!(state.dial_failed("ssh transport: Connection refused (os error 111)"));
+        assert!(state.redial_at.is_some(), "a host not there yet is dialled again");
+        // Still on its way, so the app keeps it up and the background
+        // takes it as a dial.
+        assert_eq!(state.status, "connecting to u@h:22");
+        // The same failure told again (the link closed too) counts once.
+        assert!(state.dial_failed("disconnected: the link closed"));
+        assert_eq!((state.redial_tries, state.redial_wait), (1, REDIAL_FIRST * 2));
+        for _ in 0..10 {
+            state.redial_at = None;
+            state.dial_failed("timed out");
+        }
+        assert_eq!(state.redial_wait, REDIAL_MOST, "the wait stops growing");
+
+        // Tried enough: until the phone comes back, or a tap.
+        state.redial_at = None;
+        state.redial_tries = REDIAL_TRIES;
+        assert!(!state.dial_failed("timed out"));
+        assert!(state.redial_at.is_none());
+        state.handle(Cmd::CheckConnection);
+        assert!(state.redial_at.is_some() && state.redial_tries == 0, "back to the app: at once");
+
+        // A login refused fails the same way again: a tap, not a wait, and
+        // not the network coming back either.
+        state.redial_at = None;
+        assert!(!state.dial_failed("ssh: the host refused the login for user"));
+        assert!(state.redial_at.is_none() && state.redial_lasting);
+        state.handle(Cmd::CheckConnection);
+        assert!(state.redial_at.is_none(), "what fails again is not made again");
+
+        // The auto-reconnect setting turned off: no wait for a dial.
+        state.redial_lasting = false;
+        assert!(state.dial_failed("timed out"));
+        state.handle(Cmd::SetSetting {
+            key: "auto-reconnect".into(),
+            value: "false".into(),
+        });
+        assert!(!state.redialing && state.redial_at.is_none());
+        assert!(!state.dial_failed("timed out"), "off: it says failed");
+        // And on again: what failed is dialled at once.
+        state.handle(Cmd::SetSetting {
+            key: "auto-reconnect".into(),
+            value: "true".into(),
+        });
+        assert!(state.redialing && state.redial_at.is_some() && state.redial_tries == 0);
+        // A host key forgotten is forgotten for the next dial too.
+        state.handle(Cmd::ForgetHostKey);
+        assert_eq!(state.ssh.as_ref().unwrap().known_host, None);
+
+        // Disconnected when asked: nothing is dialled again by itself, and
+        // no login is kept.
+        state.handle(Cmd::Disconnect);
+        assert!(state.ssh.is_none());
+        assert!(state.redial_at.is_none() && !state.redialing);
+        assert!(!state.dial_failed("timed out"));
+        assert!(state.redial_at.is_none());
+    }
+
+    #[test]
+    fn a_shell_that_reads_no_views_is_made_none_but_still_told() {
+        let changes = Arc::default();
+        let mut state = state_with(&changes, false);
+        state.views_made = Instant::now() - VIEWS_EVERY;
+        state.publish_views();
+        assert_eq!(state.published.lock().unwrap().views.revision, 0);
+        assert_eq!(changes.load(Ordering::Relaxed), 1, "it pulls each view itself");
+        state.handle(Cmd::ViewsRead);
+        assert!(state.views_dirty.get(), "the first read has them made");
+    }
+
+    #[test]
+    fn attach_uses_the_replayed_font_without_changing_the_connection_default() {
+        let mut state = state();
+        state.size_pt = 18.0;
+        for (value, expected) in [
+            (r#"{"mode":"pinned","pt":11}"#, 11.0),
+            (r#"{"mode":"pinned","pt":90}"#, 72.0),
+            (r#"{"mode":"follow"}"#, 18.0),
+        ] {
+            state.handle(Cmd::SetSetting { key: "font".into(), value: value.into() });
+            assert_eq!(state.attach_font_pt(), expected);
+        }
+    }
+
+    #[test]
+    fn only_new_or_fresh_rows_wake_the_reader_without_reloading_views() {
+        let changes = Arc::default();
+        let mut state = state_with(&changes, true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.notify = Arc::new(QuietNotify { changes: Arc::clone(&changes), publications: Some(tx) });
+        state.views_dirty.set(false);
+        state.screen_dirty = true;
+        state.views_made = Instant::now() - VIEWS_EVERY;
+        state.publish_views();
+        assert!(!state.screen_dirty, "a paint makes no rows nobody wants");
+        assert!(rx.try_recv().is_err());
+        state.handle(Cmd::WantScreen(true));
+        assert!(state.screen_wanted && state.screen_dirty, "wanted rows are made at once");
+        state.publish_views();
+        assert!(!state.screen_dirty);
+        assert_eq!(rx.try_recv().unwrap().0, "screen_changed");
+        state.screen_dirty = true;
+        state.views_made = Instant::now() - VIEWS_EVERY;
+        state.publish_views();
+        assert!(rx.try_recv().is_err(), "unchanged rows leave the reader asleep");
+        state.published.lock().unwrap().screen = "old rows".into();
+        state.screen_dirty = true;
+        state.views_made = Instant::now() - VIEWS_EVERY;
+        state.publish_views();
+        assert_eq!(rx.try_recv().unwrap().0, "screen_changed");
+        assert_eq!(changes.load(Ordering::Relaxed), 0, "rows alone come without on_change");
+    }
+
+    #[test]
+    fn a_status_change_marks_the_views_stale() {
+        let mut state = state();
+        state.views_dirty.set(false);
+        state.set_status("connecting to example");
+        assert!(state.views_dirty.get());
+    }
+
+    #[test]
+    fn uncovering_requests_the_terminal_even_after_a_covered_frame_was_serviced() {
+        let mut state = state();
+        state.handle(Cmd::SetTerminalCovered(true));
+        state.request_frame();
+        state.handle(Cmd::Render);
+        assert!(state.terminal_covered);
+        assert_eq!(state.stats.frames, 0);
+        assert!(!state.platform.frame_pending());
+
+        state.handle(Cmd::SetTerminalCovered(false));
+        assert!(!state.terminal_covered);
+        assert!(state.platform.frame_pending());
+    }
+
+    #[test]
+    fn shown_reaches_the_platform_once_per_change() {
+        let mut state = state();
+        assert!(state.platform.shown(), "shown until the shell says otherwise");
+        state.handle(Cmd::SetShown(false));
+        assert!(!state.platform.shown());
+        assert!(!state.platform.set_shown(false), "a repeat is no change");
+        state.handle(Cmd::SetShown(true));
+        assert!(state.platform.shown());
+    }
+
+    fn attached() -> Attached {
+        Attached {
+            pane_id: 1,
+            tab_id: 2,
+            window_id: 3,
+            workspace: String::new(),
+            title: String::new(),
+            dims: Default::default(),
+            alt_screen: false,
+            server_version: String::new(),
+            server_id: String::new(),
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "android"))]
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn listed_session_attaches_without_a_drawable() {
+        use thinkterm_web::raster::{GlyphPlatform, ScratchGeometry, TextPainter};
+        struct ListPainter;
+        impl GlyphPlatform for ListPainter {
+            fn now_ms(&self) -> f64 { 0.0 }
+            fn painter(&self, _: &ScratchGeometry, _: &str) -> Result<Box<dyn TextPainter>> {
+                panic!("a listed session must not paint")
+            }
+        }
+        let mut state = state();
+        state.handle(Cmd::SetShown(false));
+        let (link, _out) = crate::link::test_link_open();
+        state.link = Some(link);
+        let face = Face::new("mono", include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf").to_vec(), 0).unwrap();
+        state.fonts = Some(Rc::new(FontSet::new(vec![face]).unwrap()));
+        state.glyph_platform = Some(Rc::new(ListPainter));
+        let font = |pt| Cmd::SetSetting {
+            key: "font".into(), value: format!(r#"{{"mode":"pinned","pt":{pt}}}"#),
+        };
+        state.handle(font(6));
+        state.conn = Conn::Attaching;
+        state.handle(Cmd::ListViews(true, Some((1170, 2532, 3.0))));
+        assert!(state.attaching && state.gpu.is_none(), "the handshake starts without a device");
+        let mut reply = attached();
+        reply.dims.cols = 80;
+        reply.dims.viewport_rows = 24;
+        state.on_attached(state.link_serial, Ok(reply));
+        assert_eq!(state.conn, Conn::Ready);
+        let app = state.app.as_ref().unwrap();
+        assert_eq!(app.focused_pane(), 1);
+        assert_eq!(app.with_gpu(|gpu| (gpu.has_surface(), gpu.size())), (false, (1170, 2532)));
+        app.frame();
+        assert!(!app.fit_mobile_atlases(false, MOBILE_ATLAS_SIDE), "already compact on attach");
+        // iOS replays the pending size before showing a listed host or uncovering chat.
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&app.layout_view()).unwrap()["font_pt"], 6.0);
+        state.handle(font(40));
+        let app = state.app.as_ref().unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&app.layout_view()).unwrap()["font_pt"], 40.0);
+        assert!(app.fit_mobile_atlases(true, MOBILE_ATLAS_SIDE), "restore before displaying");
+        state.handle(Cmd::SetTerminalCovered(true));
+        state.handle(font(6));
+        state.handle(Cmd::MemoryWarning);
+        assert!(!state.app.as_ref().unwrap().fit_mobile_atlases(false, MOBILE_ATLAS_SIDE));
+        state.handle(font(40));
+        state.handle(Cmd::SetTerminalCovered(false));
+        let restored = state.app.as_ref().unwrap().layout_view();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&restored).unwrap()["font_pt"], 40.0);
+        state.handle(Cmd::ListViews(false, None));
+        assert_eq!(state.conn, Conn::Ready);
+        state.disconnect();
+        assert!(state.gpu.is_none() && state.fonts.is_none());
+    }
+
+    #[test]
+    fn a_memory_warning_evicts_only_closed_chats() {
+        let mut state = state();
+        let open = |state: &mut State, pane| state.chat_cmd(ChatCmd::Open {
+            pane, agent: "pi".into(), subscription: None,
+        });
+        open(&mut state, 1);
+        state.chat_cmd(ChatCmd::Close);
+        open(&mut state, 2);
+        assert_eq!(state.chats_kept.len(), 1);
+        state.handle(Cmd::MemoryWarning);
+        assert!(state.chats_kept.is_empty());
+        assert_eq!(state.chat.as_ref().unwrap().pane, 2);
+    }
+
+    #[test]
+    fn queued_sends_survive_chat_eviction_and_wait_for_the_matching_history() {
+        use crate::ssh::Out;
+        use thinkterm_agent_chat::{Attachment, Ev, Item};
+
+        for eviction in ["memory warning", "capacity", "expiry"] {
+            let mut state = state();
+            let mut wire = chat_link(&mut state);
+            let open = |state: &mut State, pane, agent: &str| state.chat_cmd(ChatCmd::Open {
+                pane, agent: agent.into(), subscription: None,
+            });
+            open(&mut state, 3, "pi");
+            let model = &mut state.chat.as_mut().unwrap().model;
+            model.apply(Ev::History {
+                items: vec![Item::Text { id: "old".into(), text: "evict this transcript".into() }],
+                more: false, reset: true,
+            });
+            model.lost();
+            let file = Attachment { name: "example.txt".into(), path: Some("/tmp/example.txt".into()), ..Default::default() };
+            state.chat_say("first".into(), vec![file.clone()]);
+            state.chat_say("second".into(), vec![]);
+            state.chat_cmd(ChatCmd::Close);
+            match eviction {
+                "capacity" => for i in 0..CHATS_KEPT {
+                    open(&mut state, 10 + i as u32, "pi");
+                    state.chat_cmd(ChatCmd::Close);
+                },
+                "expiry" => {
+                    state.chats_kept[0].left -= CHAT_KEPT_FOR;
+                    state.expire_kept_chats();
+                }
+                _ => state.handle(Cmd::MemoryWarning),
+            }
+            assert_eq!(state.pending_sends.len(), 1, "{eviction}");
+            state.handle(Cmd::MemoryWarning);
+            assert!(state.chats_kept.is_empty());
+            // The same pane number on another server or with another agent cannot take the sends.
+            state.link.as_ref().unwrap().lease_mut().server_id = Some("server-b".into());
+            open(&mut state, 3, "pi");
+            state.link.as_ref().unwrap().lease_mut().server_id = Some("server-a".into());
+            open(&mut state, 3, "codex");
+            assert_eq!(state.pending_sends.len(), 1);
+            open(&mut state, 3, "pi");
+            assert!(state.pending_sends.is_empty());
+            let chat = state.chat.as_ref().unwrap();
+            assert_eq!(chat.model.view().rows.len(), 2, "only the outgoing rows survive");
+            let generation = chat.generation;
+            let event = |state: &mut State, event: Ev| state.on_net(state.link_serial, 0,
+                Net::ChatLine { generation, line: serde_json::to_string(&event).unwrap() });
+            let take_sends = |wire: &mut tokio::sync::mpsc::UnboundedReceiver<Out>| {
+                let mut sends = Vec::new();
+                while let Ok(msg) = wire.try_recv() {
+                    if let Out::ChatLine { line, .. } = msg {
+                        if let ChatOp::Send { text, attachments } = serde_json::from_str(&line).unwrap() {
+                            sends.push((text, attachments));
+                        }
+                    }
+                }
+                sends
+            };
+            event(&mut state, Ev::Hello { protocol: 3, agent: "pi".into(), title: None, guessed: false });
+            assert!(take_sends(&mut wire).is_empty());
+            event(&mut state, Ev::History { items: vec![], more: false, reset: true });
+            assert_eq!(take_sends(&mut wire), [("first".into(), vec![file]), ("second".into(), vec![])]);
+            event(&mut state, Ev::History { items: vec![], more: false, reset: true });
+            assert!(take_sends(&mut wire).is_empty());
+        }
+    }
+
+    fn old_completions(serial: u64) -> Vec<Cmd> {
+        vec![
+            Cmd::Dialed { serial, outcome: Ok(()) },
+            Cmd::Dialed { serial, outcome: Err("old dial".into()) },
+            Cmd::Attached { serial, outcome: Ok(attached()) },
+            Cmd::Attached { serial, outcome: Err("old handshake".into()) },
+        ]
+    }
+
+    #[test]
+    fn disconnect_ignores_queued_completions_without_a_successor() {
+        let mut state = state();
+        let old = state.link_serial;
+        state.handle(Cmd::Disconnect);
+        for cmd in old_completions(old) {
+            state.handle(cmd);
+            assert_eq!(state.conn, Conn::Idle);
+            assert_eq!(state.status, "disconnected");
+            assert_eq!(state.stats.errors, 0);
+            assert!(!state.attaching);
+            assert!(state.link.is_none());
+        }
+    }
+
+    #[test]
+    fn old_completions_cannot_change_a_successor_or_clear_its_handshake() {
+        let mut state = state();
+        let old = state.link_serial;
+        state.handle(Cmd::Disconnect);
+        // Install a successor without opening a real SSH connection or GPU.
+        let link = crate::link::test_link();
+        link.opened();
+        state.link = Some(link.clone());
+        state.conn = Conn::Connecting;
+        state.set_status("new connection");
+        state.attaching = true;
+        for cmd in old_completions(old) {
+            state.handle(cmd);
+            assert_eq!(state.conn, Conn::Connecting);
+            assert_eq!(state.status, "new connection");
+            assert_eq!(state.stats.errors, 0);
+            assert!(state.attaching);
+            assert!(state.link.is_some());
+            assert!(link.is_open());
+        }
+        // The current generation must still deliver failures normally.
+        state.handle(Cmd::Attached {
+            serial: state.link_serial,
+            outcome: Err("current handshake".into()),
+        });
+        assert_eq!(state.conn, Conn::Disconnected("current handshake".into()));
+        assert!(!state.attaching);
+        assert!(state.link.is_none());
+        assert!(!link.is_open());
+    }
+
+    /// What the shell was told under "via", in order.
+    struct ViaNotify(Arc<Mutex<Vec<String>>>);
+
+    impl Notify for ViaNotify {
+        fn on_frame_needed(&self) {}
+        fn on_status(&self, _: String) {}
+        fn on_log(&self, _: String) {}
+        fn on_title(&self, _: String) {}
+        fn on_change(&self) {}
+        fn on_clipboard(&self, _: String) {}
+        fn on_focus_input(&self) {}
+        fn on_ime_anchor(&self, _: f64, _: f64, _: f64, _: f64) {}
+        fn on_host_key_required(&self, _: String, _: String, _: bool, _: String) {}
+        fn on_published(&self, key: String, value: String) {
+            if key == "via" {
+                self.0.lock().unwrap().push(value);
+            }
+        }
+        fn on_bell(&self) {}
+        fn on_preview(&self, _: u32, _: String) {}
+    }
+
+    #[test]
+    fn the_address_gone_through_is_told_as_it_changes() {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let (tx, _) = std::sync::mpsc::channel();
+        let mut state = State::new(
+            tx,
+            Box::new(ViaNotify(Arc::clone(&told))),
+            Arc::new(Mutex::new(Published::default())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(icons::Shown::new(icons::catalog())),
+        );
+        let serial = state.link_serial;
+        let link = crate::link::test_link();
+        state.link = Some(link.clone());
+        let (first, _) = link.begin_dial();
+        let lan = Net::Connected { via: Some("192.168.1.10".into()) };
+        state.handle(Cmd::Net { serial, dial: first, net: lan });
+        // Down: none until it is back.
+        state.handle(Cmd::Net { serial, dial: first, net: Net::Closed("gone".into()) });
+        // The App's own redial leaves the status as it was; through another
+        // of the host's addresses, the shell hears of it all the same.
+        let (second, _) = link.begin_dial();
+        let public = || Net::Connected { via: Some("203.0.113.7:2222".into()) };
+        state.handle(Cmd::Net { serial, dial: second, net: public() });
+        state.handle(Cmd::Net { serial, dial: second, net: public() });
+        // Ended by the person: its close never comes through, the label goes.
+        state.disconnect();
+        state.handle(Cmd::Net { serial, dial: second, net: Net::Closed("ended".into()) });
+        assert_eq!(*told.lock().unwrap(), vec!["192.168.1.10", "", "203.0.113.7:2222", ""]);
+    }
+
+    #[test]
+    fn a_dial_given_up_cannot_fail_the_one_after_it() {
+        let mut state = state();
+        let serial = state.link_serial;
+        let link = crate::link::test_link();
+        let (first, _) = link.begin_dial();
+        link.opened();
+        state.link = Some(link.clone());
+        // The App lets the reconnect go, then dials again on the same link
+        // before the first dial's thread has said goodbye.
+        link.shutdown();
+        let (second, mut answer) = link.begin_dial();
+        state.handle(Cmd::Net { serial, dial: first, net: Net::Connected { via: None } });
+        state.handle(Cmd::Net { serial, dial: first, net: Net::Closed("let go".into()) });
+        assert!(matches!(answer.try_recv(), Ok(None)), "the second dial still waits for its own");
+        assert!(!link.is_open());
+        // Its own close still ends it.
+        state.handle(Cmd::Net { serial, dial: second, net: Net::Closed("refused".into()) });
+        assert!(matches!(answer.try_recv(), Ok(Some(Err(_)))));
+    }
+}

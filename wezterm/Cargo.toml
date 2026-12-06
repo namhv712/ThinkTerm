@@ -1,0 +1,95 @@
+[package]
+name = "wezterm"
+version = "0.1.0"
+authors = ["Wez Furlong <wez@wezfurlong.org>"]
+edition = "2018"
+publish = false
+autobins = false
+
+[[bin]]
+name = "thinkterm"
+path = "src/main.rs"
+
+[[bin]]
+name = "wezterm"
+path = "src/bin/wezterm.rs"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[features]
+default = ["tailnet"]
+# `thinkterm tailnet`: a tailnet joined with no Tailscale app installed.
+tailnet = ["dep:thinkterm-tailnet", "dep:thinkterm-wireguard"]
+
+[dependencies]
+futures.workspace = true
+thinkterm-reverse-access = { path = "../thinkterm-reverse-access" }
+base64 = { workspace = true, features = ["std"] }
+thinkterm-tailnet = { workspace = true, optional = true }
+# `thinkterm wireguard`: plain WireGuard tunnels, held beside the tailnet.
+thinkterm-wireguard = { workspace = true, optional = true }
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+clap_complete_fig.workspace = true
+codec.workspace = true
+config.workspace = true
+env-bootstrap.workspace = true
+filedescriptor.workspace = true
+hostname.workspace = true
+humantime.workspace = true
+image.workspace = true
+libc.workspace = true
+log.workspace = true
+mux.workspace = true
+portable-pty.workspace = true
+procinfo.workspace = true
+promise.workspace  =true
+serde.workspace = true
+serde_json.workspace = true
+shell-words.workspace = true
+smol.workspace = true
+tabout.workspace = true
+tempfile.workspace = true
+termwiz-funcs.workspace = true
+termwiz.workspace = true
+textwrap.workspace  =true
+thinkterm-plugin-channel = { workspace = true, features = ["native"] }
+thinkterm-plugin-panel.workspace = true
+thinkterm-proto.workspace = true
+# `cli agent chat`: the bridge between a phone's chat and the agent in a pane.
+thinkterm-agent-chat = { workspace = true, features = ["host"] }
+thinkterm-tui = { path = "../thinkterm-tui" }
+thinkterm-update.workspace = true
+thinkterm-file-index.workspace = true
+umask.workspace = true
+url.workspace = true
+wezterm-client.workspace = true
+wezterm-gui-subcommands.workspace = true
+wezterm-term.workspace = true
+
+[target."cfg(unix)".dependencies]
+termios.workspace = true
+
+[target."cfg(windows)".dependencies.winapi]
+features = [
+    "winbase",
+    "winerror",
+    "winnls",
+    "winuser",
+    "consoleapi",
+    "handleapi",
+    "fileapi",
+    "synchapi",
+    "minwinbase",
+    "processthreadsapi",
+    "sddl",
+    "securitybaseapi",
+    "winnt",
+]
+workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+cc.workspace = true
+embed-resource.workspace = true

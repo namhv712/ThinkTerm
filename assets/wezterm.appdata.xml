@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <content_rating type="oars-1.0" />
+  <id>com.roversx.thinkterm</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>ThinkTerm</name>
+  <summary>A workspace-first terminal emulator and multiplexer</summary>
+  <description>
+    <p>
+      ThinkTerm is a workspace-first terminal emulator with support for
+      modern features such as fonts with ligatures, hyperlinks, multiple
+      windows, tabs and split panes.
+    </p>
+
+    <p>
+      Configuration is expressed using Lua and many powerful functions are
+      provided to help you customize your terminal to your workflow.
+    </p>
+
+    <p>
+      Integrated ssh allows using multiple tabs and panes without requiring
+      tmux to be installed on the remote host, and remote multiplexer support
+      allows tmux+mosh style workflows without using tmux or mosh, while
+      providing a fully native GUI locally.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">com.roversx.thinkterm.desktop</launchable>
+
+  <url type="homepage">https://github.com/RoversX/thinkterm</url>
+  <url type="help">https://github.com/RoversX/thinkterm</url>
+  <url type="bugtracker">https://github.com/RoversX/thinkterm/issues</url>
+
+  <developer_name>RoversX</developer_name>
+</component>
